@@ -217,7 +217,7 @@
 /* ============ 版チェック（ブラウザキャッシュで古いページが残る問題への対策） ============
    サーバー上の version.txt とこのページの版が違えば、新しいURLで開き直して最新版を取りに行く。
    公開のたびに PAGE_VER と version.txt を一緒に上げること。 */
-const PAGE_VER = "0.30.0";
+const PAGE_VER = "0.31.0";
 (function(){
   try {
     fetch("version.txt", { cache: "no-store" }).then(r => r.text()).then(v => {
@@ -778,7 +778,7 @@ function buildGround(def){
   geo.computeVertexNormals();
   const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, color: 0x9fd08a }));
   courseGroup.add(mesh);
-  new THREE.TextureLoader().load(def.tex + "?v=300", (tex) => {
+  new THREE.TextureLoader().load(def.tex + "?v=310", (tex) => {
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
     tex.repeat.set(def.repX, def.repY);
     tex.magFilter = THREE.NearestFilter;
@@ -834,7 +834,7 @@ function buildGreenMesh(){
   const m = new THREE.Mesh(geo, mat);
   courseGroup.add(m);
   if (!greenTexObj){
-    new THREE.TextureLoader().load("tex/gtex_green.png?v=300", (tex) => {
+    new THREE.TextureLoader().load("tex/gtex_green.png?v=310", (tex) => {
       tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
       tex.magFilter = THREE.NearestFilter;
       greenTexObj = tex; mat.map = tex; mat.needsUpdate = true;
@@ -853,7 +853,7 @@ function buildGreenCup(){
   const flag = new THREE.Mesh(new THREE.PlaneGeometry(0.68, 0.334),
     new THREE.MeshBasicMaterial({ color:0xe53935, side:THREE.DoubleSide, transparent:true }));
   flag.position.set(CUP.x + 0.34, gy + 1.23, CUP.z); courseGroup.add(flag);
-  new THREE.TextureLoader().load("flag.png?v=300", (tex) => {
+  new THREE.TextureLoader().load("flag.png?v=310", (tex) => {
     flag.material.map = tex; flag.material.color.set(0xffffff);
     flag.material.needsUpdate = true;
   }, undefined, () => { /* 読み込み失敗：赤旗を維持 */ });
@@ -1401,6 +1401,7 @@ function buildCourse(i){
   def.decorate();
   rollWeather();   // ホールごとに天候を抽選し、フォグ・空・雨・風へ反映する
   applyWeather();
+  setBgmSong("radetzky");   // ホールの開始はラデツキー行進曲
 }
 // コース背景：NONO HD-2D lite の地方遠景（far_*）を円筒に貼る（コースごとに buildCourse が差し替え）
 const bgTexCache = {};
@@ -1429,7 +1430,7 @@ function buildBackdrop(def){
   courseGroup.add(mesh);
   const key = def.bg;
   if (bgTexCache[key]){ mat.map = bgTexCache[key]; mat.opacity = 1; mat.needsUpdate = true; }
-  else new THREE.TextureLoader().load("bg/" + key + ".jpg?v=300", (tex) => {
+  else new THREE.TextureLoader().load("bg/" + key + ".jpg?v=310", (tex) => {
     tex.wrapS = THREE.RepeatWrapping; tex.repeat.set(5, 1);
     bgTexCache[key] = tex; mat.map = tex; mat.opacity = 1; mat.needsUpdate = true;
   });
@@ -1440,6 +1441,33 @@ for (let i=0;i<7;i++){
     new THREE.MeshBasicMaterial({ color:0xffffff, transparent:true, opacity:0.92 }));
   cl.scale.y = 0.38; cl.position.set(-220+rand()*440, 78+rand()*30, -120-rand()*300); scene.add(cl);
 }
+/* ---- BGM：場面で3曲を切り替える（2026-12-05 マーチ採用） ----
+   buildCourse が setBgmSong を呼ぶため、曲データと切替関数は buildCourse(0) より前に置く（TDZ 回避）。
+   play     ：プレイ中の爽快ループ（C→G→Am→F、8分音符×32ステップ）
+   radetzky ：ラデツキー行進曲（J.シュトラウス1世）。タイトル〜各ホールの開始（最初のショットまで）
+   pomp     ：威風堂々第1番トリオ（エルガー）。ホールアウト後の結果画面
+   どちらも作曲者は死後70年を過ぎ著作権終了。音符データは公刊楽譜から起こした。
+   ラデツキーは Wikipedia 掲載の LilyPond 楽譜（C major）から、威風堂々は G major の歌唱譜から採譜。
+   ラデツキー第4小節の低音 G は、旋律のまとまりのため原譜の G3 でなく G4 に置いた（編曲上の選択）。 */
+const BGM_MEL = [76,0,79,0, 81,0,79,0, 74,0,79,0, 83,0,79,0, 81,0,84,0, 83,0,81,0, 81,0,79,0, 76,0,72,0];
+const BGM_BASS = [48, 43, 45, 41];
+const RAD_MEL = [72,72,72,0, 72,72,72,0, 76,0,74,0, 72,0,0,71, 69,68,69,71, 72,0,74,0, 67,0,0,0, 0,0,0,0];
+const RAD_BASS = [48, 48, 45, 43];
+const POMP_MEL = [71,0,71,0, 69,71,72,0, 74,0,0,0, 72,0,0,0, 67,0,67,0, 64,66,67,0, 60,0,0,0, 62,0,0,0, 62,0,0,0, 66,69,71,0, 76,0,0,0, 72,0,0,0];
+const POMP_BASS = [43, 48, 43, 38, 43, 38];
+const SONGS = {
+  play:     { mel: BGM_MEL,  bass: BGM_BASS,  tempo: 138, march: false },
+  radetzky: { mel: RAD_MEL,  bass: RAD_BASS,  tempo: 176, march: true, snare: 0.10 },
+  pomp:     { mel: POMP_MEL, bass: POMP_BASS, tempo: 92,  march: true, snare: 0.05 }
+};
+let bgmSong = "radetzky";
+const bgm = { on:false, step:0, nextT:0, timer:null };
+function setBgmSong(k){
+  if (bgmSong === k || !SONGS[k]) return;
+  bgmSong = k; bgm.step = 0;
+  if (bgm.on && typeof AC !== "undefined" && AC) bgm.nextT = AC.currentTime + 0.06;   // 拍の頭から切り替える
+}
+
 buildCourse(0);
 
 /* ============ ボール／キャラ／マーカー ============ */
@@ -1497,29 +1525,29 @@ function setCharaTex(tex, h, cy){
    フォロー絵は 2026-11-23 に不使用が確定したため、読み込み自体をやめた（ファイルは残す）。 */
 const FINISH_H = 1.340, FINISH_Y = 0.689;   // 人物割合 1990/2184 → 同上
 // ゴルファー絵（golfer.png：英国紳士風 nono）が読めたら差し替える。失敗時は上の簡易スプライトのまま（フォールバック）。
-new THREE.TextureLoader().load("golfer.png?v=300", (tex) => {
+new THREE.TextureLoader().load("golfer.png?v=310", (tex) => {
   tex.magFilter = THREE.NearestFilter;   // ドット絵をくっきり表示
   texStand = tex;
   if (state === "aim" && !texAddress) setCharaTex(texStand);   // アドレス絵が既にあればそちらを優先（打つ前の構え）
 }, undefined, () => { /* 読み込み失敗：簡易スプライトを維持 */ });
 // スイング絵（6段階：アドレス／テークバック／トップ／ダウンスイング／インパクト／フィニッシュ）
-new THREE.TextureLoader().load("swing_address.png?v=300", (tex) => {
+new THREE.TextureLoader().load("swing_address.png?v=310", (tex) => {
   tex.magFilter = THREE.NearestFilter; texAddress = tex;
   if (state === "aim") setCharaTex(texAddress);   // 打つ前はアドレス絵で打つ方向を向く
 }, undefined, () => { /* 読み込み失敗：アドレスは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_takeback.png?v=300", (tex) => {
+new THREE.TextureLoader().load("swing_takeback.png?v=310", (tex) => {
   tex.magFilter = THREE.NearestFilter; texTakeback = tex;
 }, undefined, () => { /* 読み込み失敗：テークバックは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_back.png?v=300", (tex) => {
+new THREE.TextureLoader().load("swing_back.png?v=310", (tex) => {
   tex.magFilter = THREE.NearestFilter; texBack = tex;
 }, undefined, () => { /* 読み込み失敗：トップは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_down.png?v=300", (tex) => {
+new THREE.TextureLoader().load("swing_down.png?v=310", (tex) => {
   tex.magFilter = THREE.NearestFilter; texDown = tex;
 }, undefined, () => { /* 読み込み失敗：ダウンスイングは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_impact.png?v=300", (tex) => {
+new THREE.TextureLoader().load("swing_impact.png?v=310", (tex) => {
   tex.magFilter = THREE.NearestFilter; texImpact = tex;
 }, undefined, () => { /* 読み込み失敗：インパクトは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_finish.png?v=300", (tex) => {
+new THREE.TextureLoader().load("swing_finish.png?v=310", (tex) => {
   tex.magFilter = THREE.NearestFilter; texFinish = tex;
 }, undefined, () => { /* 読み込み失敗：フィニッシュは立ち絵のまま */ });
 const charShadow = blobShadow(0.6, 0.42);
@@ -2124,10 +2152,8 @@ function getNoise(ac){
 function noiseSrc(ac, loop){ const s = ac.createBufferSource(); s.buffer = getNoise(ac); s.loop = !!loop; return s; }
 const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
 
-/* ---- BGM：C→G→Am→F、8分音符×32ステップのループ ---- */
-const BGM_MEL = [76,0,79,0, 81,0,79,0, 74,0,79,0, 83,0,79,0, 81,0,84,0, 83,0,81,0, 81,0,79,0, 76,0,72,0];
-const BGM_BASS = [48, 43, 45, 41];
-const bgm = { on:false, step:0, nextT:0, timer:null };
+/* BGM の曲データ・現在曲・切替関数は buildCourse(0) より前（コース定義付近）に宣言してある。
+   ここは音源エンジン（pluck／bassNote／スケジューラ）のみ。 */
 function pluck(m, t, vol){
   const ac = AC;
   const o = ac.createOscillator(), g = ac.createGain();
@@ -2170,21 +2196,33 @@ function kickPop(t){
   g.gain.exponentialRampToValueAtTime(0.001, t + 0.11);
   o.connect(g).connect(soundBus(ac)); o.start(t); o.stop(t + 0.12);
 }
+function snareNoise(t, vol){
+  const ac = AC;
+  const src = noiseSrc(ac, false);
+  const bp = ac.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = 1900; bp.Q.value = 0.9;
+  const g = ac.createGain();
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+  src.connect(bp).connect(g).connect(soundBus(ac)); src.start(t); src.stop(t + 0.1);
+}
 function scheduleStep(s, t){
-  const m = BGM_MEL[s];
+  const song = SONGS[bgmSong];
+  const m = song.mel[s];
   if (m) pluck(m, t, 0.16);
-  if (s % 8 === 0){ bassNote(BGM_BASS[s / 8], t, 0.20, 0.34); kickPop(t); }
-  if (s % 8 === 4) bassNote(BGM_BASS[(s - 4) / 8] + 7, t, 0.10, 0.2);
-  if (s % 4 === 2) hatNoise(t, 0.045);
+  const bar = Math.floor(s / 8) % song.bass.length;
+  if (s % 8 === 0){ bassNote(song.bass[bar], t, 0.20, 0.34); kickPop(t); }
+  if (s % 8 === 4) bassNote(song.bass[bar] + 7, t, 0.10, 0.2);
+  if (s % 4 === 2){ if (song.march) snareNoise(t, song.snare || 0.08); else hatNoise(t, 0.045); }
 }
 function bgmTick(){
   if (!bgm.on || !AC) return;
-  const SPB = 60 / 138 / 2;   // テンポ138、8分音符
+  const song = SONGS[bgmSong];
+  const SPB = 60 / song.tempo / 2;   // 8分音符
   if (bgm.nextT < AC.currentTime - 0.1) bgm.nextT = AC.currentTime + 0.05;
   while (bgm.nextT < AC.currentTime + 0.28){
     scheduleStep(bgm.step, bgm.nextT);
     bgm.nextT += SPB;
-    bgm.step = (bgm.step + 1) % 32;
+    bgm.step = (bgm.step + 1) % song.mel.length;
   }
 }
 function bgmStart(){
@@ -2385,6 +2423,7 @@ function fire(p){
   const curve = sign * dN * 12 * Math.PI / 180; // 最大12°
   const mult = 1 - 0.25 * dN;                   // 最大−25%
   strokes++; strokesEl.textContent = strokes;
+  if (strokes === 1) setBgmSong("play");   // 最初のショットでプレイ中BGMへ
   prevBallPos.copy(ball.position);
   const dir = aimVector(lockedAim + curve);
   const isPutt = c.name === "PT";
@@ -2549,6 +2588,7 @@ function holed(){
   ball.position.set(CUP.x, 0.04, CUP.z);
   rollSoundStop();
   cupSound();
+  setBgmSong("pomp");   // クリア画面は威風堂々
   totalScore += strokes;
   // 伝説のクラブの記録：コースベストとバーディー以上を数え、条件を満たせば入手
   if (records.best[courseIdx] === undefined || strokes < records.best[courseIdx]) records.best[courseIdx] = strokes;
@@ -2873,6 +2913,15 @@ window.__golf = {
   wx: () => weather && { kind: weather.kind, spd: Math.round(weather.spd * 10) / 10, wx: Math.round(weather.wx * 10) / 10, wz: Math.round(weather.wz * 10) / 10, fogFar: Math.round(scene.fog.far) },
   setWx: (kind) => { rollWeather(kind); applyWeather(); updateBestZone(); renderWxPill(); },
   rec: () => ({ bestShots: records.bestShots, birdiePlus: records.birdiePlus, maxShot: Math.round(records.maxShot), unlocked: records.unlocked.slice(), best: Object.assign({}, records.best), bag: settings.bag.slice(), nClubs: CLUBS.length }),
+  bgm: () => bgmSong,
+  setSong: (k) => { setBgmSong(k); return bgmSong; },
+  schedAll: () => {   // 全曲の全ステップをスケジュールしてみて例外が出ないか確認する検証用
+    const keep = bgmSong; let n = 0;
+    try {
+      for (const k of Object.keys(SONGS)){ bgmSong = k; for (let s = 0; s < SONGS[k].mel.length; s++){ scheduleStep(s, AC.currentTime + 0.1 + n * 0.01); n++; } }
+    } finally { bgmSong = keep; }
+    return n;
+  },
   surf: (x, z) => surfaceAt(x, z),
   snd: () => ({ ac: AC ? AC.state : "none", bgm: bgm.on, step: bgm.step, wind: !!windN, fly: !!flyN, roll: !!rollN }),
   shotSurf: () => shot ? (shot.surf || null) : null,
