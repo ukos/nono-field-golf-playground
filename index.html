@@ -223,7 +223,7 @@
 /* ============ 版チェック（ブラウザキャッシュで古いページが残る問題への対策） ============
    サーバー上の version.txt とこのページの版が違えば、新しいURLで開き直して最新版を取りに行く。
    公開のたびに PAGE_VER と version.txt を一緒に上げること。 */
-const PAGE_VER = "0.38.0";
+const PAGE_VER = "0.39.0";
 (function(){
   try {
     fetch("version.txt", { cache: "no-store" }).then(r => r.text()).then(v => {
@@ -784,7 +784,7 @@ function buildGround(def){
   geo.computeVertexNormals();
   const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, color: 0x9fd08a }));
   courseGroup.add(mesh);
-  new THREE.TextureLoader().load(def.tex + "?v=380", (tex) => {
+  new THREE.TextureLoader().load(def.tex + "?v=390", (tex) => {
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
     tex.repeat.set(def.repX, def.repY);
     tex.magFilter = THREE.NearestFilter;
@@ -840,7 +840,7 @@ function buildGreenMesh(){
   const m = new THREE.Mesh(geo, mat);
   courseGroup.add(m);
   if (!greenTexObj){
-    new THREE.TextureLoader().load("tex/gtex_green.png?v=380", (tex) => {
+    new THREE.TextureLoader().load("tex/gtex_green.png?v=390", (tex) => {
       tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
       tex.magFilter = THREE.NearestFilter;
       greenTexObj = tex; mat.map = tex; mat.needsUpdate = true;
@@ -859,7 +859,7 @@ function buildGreenCup(){
   const flag = new THREE.Mesh(new THREE.PlaneGeometry(0.68, 0.334),
     new THREE.MeshBasicMaterial({ color:0xe53935, side:THREE.DoubleSide, transparent:true }));
   flag.position.set(CUP.x + 0.34, gy + 1.23, CUP.z); courseGroup.add(flag);
-  new THREE.TextureLoader().load("flag.png?v=380", (tex) => {
+  new THREE.TextureLoader().load("flag.png?v=390", (tex) => {
     flag.material.map = tex; flag.material.color.set(0xffffff);
     flag.material.needsUpdate = true;
   }, undefined, () => { /* 読み込み失敗：赤旗を維持 */ });
@@ -1436,7 +1436,7 @@ function buildBackdrop(def){
   courseGroup.add(mesh);
   const key = def.bg;
   if (bgTexCache[key]){ mat.map = bgTexCache[key]; mat.opacity = 1; mat.needsUpdate = true; }
-  else new THREE.TextureLoader().load("bg/" + key + ".jpg?v=380", (tex) => {
+  else new THREE.TextureLoader().load("bg/" + key + ".jpg?v=390", (tex) => {
     tex.wrapS = THREE.RepeatWrapping; tex.repeat.set(5, 1);
     bgTexCache[key] = tex; mat.map = tex; mat.opacity = 1; mat.needsUpdate = true;
   });
@@ -1468,14 +1468,16 @@ const POMP_HARM = [67,0,67,0, 66,67,69,0, 71,0,0,0, 69,0,0,0, 64,0,64,0, 60,62,6
 const POMP_CHORDS = [[59,62,67], [60,64,67], [59,62,67], [57,62,66], [59,62,67], [57,62,66]];   // G / C / G / D / G / D
 const SONGS = {
   play:     { mel: BGM_MEL,  bass: BGM_BASS,  tempo: 138, march: false },
-  radetzky: { mel: RAD_MEL,  bass: RAD_BASS,  tempo: 176, march: true, snare: 0.10, harm: RAD_HARM, chords: RAD_CHORDS },
-  pomp:     { mel: POMP_MEL, bass: POMP_BASS, tempo: 92,  march: true, snare: 0.05, harm: POMP_HARM, chords: POMP_CHORDS }
+  radetzky: { mel: RAD_MEL,  bass: RAD_BASS,  tempo: 176, march: true, thick: true, snare: 0.10, harm: RAD_HARM, chords: RAD_CHORDS },
+  pomp:     { mel: POMP_MEL, bass: POMP_BASS, tempo: 92,  march: true, thick: true, snare: 0.05, harm: POMP_HARM, chords: POMP_CHORDS }
 };
 let bgmSong = "radetzky";
 const bgm = { on:false, step:0, nextT:0, timer:null };
+let bgmChain = null;   // 厚み編曲の再生チェーン（宣言は buildCourse(0) より前）
 function setBgmSong(k){
   if (bgmSong === k || !SONGS[k]) return;
   bgmSong = k; bgm.step = 0;
+  applyBgmParams();
   if (bgm.on && typeof AC !== "undefined" && AC) bgm.nextT = AC.currentTime + 0.06;   // 拍の頭から切り替える
 }
 
@@ -1536,29 +1538,29 @@ function setCharaTex(tex, h, cy){
    フォロー絵は 2026-11-23 に不使用が確定したため、読み込み自体をやめた（ファイルは残す）。 */
 const FINISH_H = 1.340, FINISH_Y = 0.689;   // 人物割合 1990/2184 → 同上
 // ゴルファー絵（golfer.png：英国紳士風 nono）が読めたら差し替える。失敗時は上の簡易スプライトのまま（フォールバック）。
-new THREE.TextureLoader().load("golfer.png?v=380", (tex) => {
+new THREE.TextureLoader().load("golfer.png?v=390", (tex) => {
   tex.magFilter = THREE.NearestFilter;   // ドット絵をくっきり表示
   texStand = tex;
   if (state === "aim" && !texAddress) setCharaTex(texStand);   // アドレス絵が既にあればそちらを優先（打つ前の構え）
 }, undefined, () => { /* 読み込み失敗：簡易スプライトを維持 */ });
 // スイング絵（6段階：アドレス／テークバック／トップ／ダウンスイング／インパクト／フィニッシュ）
-new THREE.TextureLoader().load("swing_address.png?v=380", (tex) => {
+new THREE.TextureLoader().load("swing_address.png?v=390", (tex) => {
   tex.magFilter = THREE.NearestFilter; texAddress = tex;
   if (state === "aim") setCharaTex(texAddress);   // 打つ前はアドレス絵で打つ方向を向く
 }, undefined, () => { /* 読み込み失敗：アドレスは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_takeback.png?v=380", (tex) => {
+new THREE.TextureLoader().load("swing_takeback.png?v=390", (tex) => {
   tex.magFilter = THREE.NearestFilter; texTakeback = tex;
 }, undefined, () => { /* 読み込み失敗：テークバックは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_back.png?v=380", (tex) => {
+new THREE.TextureLoader().load("swing_back.png?v=390", (tex) => {
   tex.magFilter = THREE.NearestFilter; texBack = tex;
 }, undefined, () => { /* 読み込み失敗：トップは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_down.png?v=380", (tex) => {
+new THREE.TextureLoader().load("swing_down.png?v=390", (tex) => {
   tex.magFilter = THREE.NearestFilter; texDown = tex;
 }, undefined, () => { /* 読み込み失敗：ダウンスイングは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_impact.png?v=380", (tex) => {
+new THREE.TextureLoader().load("swing_impact.png?v=390", (tex) => {
   tex.magFilter = THREE.NearestFilter; texImpact = tex;
 }, undefined, () => { /* 読み込み失敗：インパクトは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_finish.png?v=380", (tex) => {
+new THREE.TextureLoader().load("swing_finish.png?v=390", (tex) => {
   tex.magFilter = THREE.NearestFilter; texFinish = tex;
 }, undefined, () => { /* 読み込み失敗：フィニッシュは立ち絵のまま */ });
 const charShadow = blobShadow(0.6, 0.42);
@@ -2080,7 +2082,7 @@ window.addEventListener("keyup", e => { if (e.key === " " && state === "hold") r
 let AC = null;
 /* 音声の生成は click／touchend ハンドラの中でだけ行う（生成と同じ呼び出しで resume、条件は state!=='running'）。
    それ以外の経路は audioRetry()（生成しない・再開の再試行のみ）。読み込み時点では生成しない（2026-12-05 統一仕様） */
-function audio(){ if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state !== "running") AC.resume(); startAmbience(); sfxInit(AC, soundBus(AC), "assets/sfx/"); return AC; }
+function audio(){ if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state !== "running") AC.resume(); startAmbience(); buildBgmChain(); sfxInit(AC, soundBus(AC), "assets/sfx/"); return AC; }
 function audioRetry(){ if (AC && AC.state !== "running") AC.resume(); return AC; }
 
 /* ============ 効果音（NONO GAMES 標準 nono-sfx） ============ */
@@ -2224,28 +2226,28 @@ const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
 
 /* BGM の曲データ・現在曲・切替関数は buildCourse(0) より前（コース定義付近）に宣言してある。
    ここは音源エンジン（pluck／bassNote／スケジューラ）のみ。 */
-function pluck(m, t, vol){
+function pluck(m, t, vol, out){
   const ac = AC;
   const o = ac.createOscillator(), g = ac.createGain();
   o.type = "triangle"; o.frequency.value = mtof(m);
   g.gain.setValueAtTime(0, t);
   g.gain.linearRampToValueAtTime(vol, t + 0.006);
   g.gain.exponentialRampToValueAtTime(0.001, t + 0.30);
-  o.connect(g).connect(soundBus(ac)); o.start(t); o.stop(t + 0.32);
+  o.connect(g).connect(out || soundBus(ac)); o.start(t); o.stop(t + 0.32);
   const o2 = ac.createOscillator(), g2 = ac.createGain();
   o2.type = "sine"; o2.frequency.value = mtof(m) * 2;
   g2.gain.setValueAtTime(vol * 0.22, t);
   g2.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
-  o2.connect(g2).connect(soundBus(ac)); o2.start(t); o2.stop(t + 0.14);
+  o2.connect(g2).connect(out || soundBus(ac)); o2.start(t); o2.stop(t + 0.14);
 }
-function bassNote(m, t, vol, dur){
+function bassNote(m, t, vol, dur, out){
   const ac = AC;
   const o = ac.createOscillator(), g = ac.createGain();
   o.type = "sine"; o.frequency.value = mtof(m);
   g.gain.setValueAtTime(0, t);
   g.gain.linearRampToValueAtTime(vol, t + 0.01);
   g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-  o.connect(g).connect(soundBus(ac)); o.start(t); o.stop(t + dur + 0.02);
+  o.connect(g).connect(out || soundBus(ac)); o.start(t); o.stop(t + dur + 0.02);
 }
 function hatNoise(t, vol){
   const ac = AC;
@@ -2256,7 +2258,7 @@ function hatNoise(t, vol){
   g.gain.exponentialRampToValueAtTime(0.001, t + 0.045);
   src.connect(hp).connect(g).connect(soundBus(ac)); src.start(t); src.stop(t + 0.06);
 }
-function kickPop(t){
+function kickPop(t, out){
   const ac = AC;
   const o = ac.createOscillator(), g = ac.createGain();
   o.type = "sine";
@@ -2264,18 +2266,18 @@ function kickPop(t){
   o.frequency.exponentialRampToValueAtTime(52, t + 0.09);
   g.gain.setValueAtTime(0.16, t);
   g.gain.exponentialRampToValueAtTime(0.001, t + 0.11);
-  o.connect(g).connect(soundBus(ac)); o.start(t); o.stop(t + 0.12);
+  o.connect(g).connect(out || soundBus(ac)); o.start(t); o.stop(t + 0.12);
 }
-function snareNoise(t, vol){
+function snareNoise(t, vol, out){
   const ac = AC;
   const src = noiseSrc(ac, false);
   const bp = ac.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = 1900; bp.Q.value = 0.9;
   const g = ac.createGain();
   g.gain.setValueAtTime(vol, t);
   g.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
-  src.connect(bp).connect(g).connect(soundBus(ac)); src.start(t); src.stop(t + 0.1);
+  src.connect(bp).connect(g).connect(out || soundBus(ac)); src.start(t); src.stop(t + 0.1);
 }
-function padNote(m, t, dur, vol){
+function padNote(m, t, dur, vol, out){
   const ac = AC;
   const o = ac.createOscillator(), g = ac.createGain();
   o.type = "triangle"; o.frequency.value = mtof(m);
@@ -2283,10 +2285,31 @@ function padNote(m, t, dur, vol){
   g.gain.linearRampToValueAtTime(vol, t + 0.09);
   g.gain.setValueAtTime(vol, t + Math.max(0.1, dur - 0.25));
   g.gain.linearRampToValueAtTime(0, t + dur);
-  o.connect(g).connect(soundBus(ac)); o.start(t); o.stop(t + dur + 0.02);
+  o.connect(g).connect(out || soundBus(ac)); o.start(t); o.stop(t + dur + 0.02);
+}
+function arpNote(m, t, vol, dur, out){
+  const ac = AC;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = "triangle"; o.frequency.value = mtof(m);
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(vol, t + 0.005);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(out || soundBus(ac)); o.start(t); o.stop(t + dur + 0.02);
 }
 function scheduleStep(s, t){
   const song = SONGS[bgmSong];
+  if (song.thick && bgmChain){
+    const evs = THICK_EV[bgmSong][s] || [];
+    for (const e of evs){
+      if (e.voice === "mel" || e.voice === "shadow" || e.voice === "harm") pluck(e.m, t, e.vol, bgmChain.melBus);
+      else if (e.voice === "arp") arpNote(e.m, t, e.vol, e.dur, bgmChain.bus);
+      else if (e.voice === "pad") padNote(e.m, t, e.dur, e.vol, bgmChain.bus);
+      else if (e.voice === "bass") bassNote(e.m, t, e.vol, e.dur, bgmChain.bus);
+    }
+    if (s % 8 === 0) kickPop(t, bgmChain.bus);
+    if (s % 4 === 2) snareNoise(t, song.snare || 0.08, bgmChain.bus);
+    return;
+  }
   const m = song.mel[s];
   if (m) pluck(m, t, 0.16);
   if (song.harm && song.harm[s]) pluck(song.harm[s], t, 0.10);   // 三度のハーモニー
@@ -2317,6 +2340,107 @@ function bgmStart(){
   if (bgm.on || !AC) return;
   bgm.on = true; bgm.step = 0; bgm.nextT = AC.currentTime + 0.08;
   bgm.timer = setInterval(bgmTick, 90);
+}
+
+
+/* ============ BGM編曲テンプレート適用（行進曲の厚み編曲、2026-12-13） ============ */
+/* FIELD GOLF 行進曲の「厚み」編曲イベント生成（BGM編曲テンプレート 2026-12-12 適用）
+   音符データ（RAD_* / POMP_*）は不変更。ここで作るのは編曲イベントだけ。
+   試聴ページと検品スクリプトで同じ生成を使う。 */
+function thickEvents(songKey, D){
+  const song = D[ songKey ];
+  const SPB = 60 / song.tempo / 2;                 // 8分音符の秒数
+  const total = song.mel.length, bars = song.bass.length;
+  const ev = [];                                    // {t, m, dur, voice, vol}
+  const isPomp = songKey === "pomp";
+  const tensionBars = isPomp ? [3, 5] : [3];        // 属和音の小節（内声 ×1.22）
+  const resolveBars = isPomp ? [4, 0] : [0];        // 解決の小節（内声 ×0.85）
+  const shadowVol = isPomp ? 0.085 : 0.07;          // 旋律シャドウ（荘厳は実測 0.085／躍動は目安）
+  const curve = s => { const p = s / total; return p < 0.72 ? 0.82 + (1.15 - 0.82) * (p / 0.72) : 1.15 + (0.90 - 1.15) * ((p - 0.72) / 0.28); };
+  for (let s = 0; s < total; s++){
+    const t = s * SPB, bar = Math.floor(s / 8) % bars, r = s % 8;
+    const thin = bar === 0;                          // 導入の小節は薄く（対比）
+    const cv = curve(s);
+    const inner = tensionBars.includes(bar) ? 1.22 : (resolveBars.includes(bar) ? 0.85 : 1);
+    if (song.mel[s]){
+      ev.push({ t, m: song.mel[s], dur: 0.30, voice: "mel", vol: 0.16 * cv });
+      if (!thin) ev.push({ t, m: song.mel[s] + 12, dur: 0.30, voice: "shadow", vol: shadowVol * cv });
+    }
+    if (song.harm && song.harm[s]) ev.push({ t, m: song.harm[s], dur: 0.30, voice: "harm", vol: 0.10 * cv * inner });
+    if (r === 0){
+      // 和声の床になるパッド（厚い小節では薄く、導入の小節では従来どおり）
+      for (const n of song.chords[bar]) ev.push({ t, m: n, dur: SPB * 8 * 1.05, voice: "pad", vol: thin ? 0.042 : 0.030 });
+    }
+    if (!thin){
+      const ch = song.chords[bar];
+      ev.push({ t, m: ch[[0, 1, 2, 1][r % 4]], dur: Math.min(0.55, SPB * 1.7), voice: "arp", vol: 0.055 * cv * inner });
+    }
+    const root = song.bass[bar];
+    if (thin){
+      if (r === 0) ev.push({ t, m: root, dur: 0.34, voice: "bass", vol: 0.16 });
+      if (r === 4) ev.push({ t, m: root + 7, dur: 0.20, voice: "bass", vol: 0.08 });
+    } else if (bar === bars - 1 && r >= 4){
+      ev.push({ t, m: root + [12, 14, 16, 19][r - 4], dur: 0.20, voice: "bass", vol: 0.15 });   // 山への駆け上がり
+    } else {
+      if (r === 0) ev.push({ t, m: root, dur: 0.22, voice: "bass", vol: 0.22 });
+      if (r === 2) ev.push({ t, m: root, dur: 0.22, voice: "bass", vol: 0.13 });
+      if (r === 3) ev.push({ t, m: root + 7, dur: 0.22, voice: "bass", vol: 0.13 });
+      if (r === 4) ev.push({ t, m: root, dur: 0.22, voice: "bass", vol: 0.18 });
+      if (r === 6) ev.push({ t, m: root, dur: 0.22, voice: "bass", vol: 0.13 });
+      if (r === 7) ev.push({ t, m: root + 7, dur: 0.22, voice: "bass", vol: 0.13 });
+    }
+  }
+  return ev;
+}
+
+const THICK_PARAM = {
+  radetzky: { revLen: 1.6, revWet: 0.15, dlyBeats: 0.75, dlyFb: 0.25, dlyWet: 0.08, bus: 0.90, trim: 1.09 },
+  pomp:     { revLen: 2.4, revWet: 0.34, dlyBeats: 0.75, dlyFb: 0.28, dlyWet: 0.13, bus: 0.85, trim: 1.18 }
+};
+const THICK_EV = {};
+for (const k of Object.keys(THICK_PARAM)){
+  const evs = thickEvents(k, SONGS), by = {};
+  const SPB = 60 / SONGS[k].tempo / 2;
+  for (const e of evs){ const s = Math.round(e.t / SPB); (by[s] = by[s] || []).push(e); }
+  THICK_EV[k] = by;
+}
+const impulseCache = {};
+function makeImpulse(sec){
+  const rate = AC.sampleRate, len = Math.floor(rate * sec);
+  const buf = AC.createBuffer(2, len, rate);
+  for (let c = 0; c < 2; c++){
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.8);
+  }
+  return buf;
+}
+function buildBgmChain(){
+  if (bgmChain || !AC) return;
+  const master = soundBus(AC);
+  const out = AC.createGain(); out.connect(master);
+  const bus = AC.createGain(); bus.connect(out);
+  const conv = AC.createConvolver();
+  const wet = AC.createGain(); bus.connect(conv); conv.connect(wet); wet.connect(out);
+  const melBus = AC.createGain(); melBus.connect(bus);
+  const dly = AC.createDelay(2);
+  const fb = AC.createGain();
+  const dwet = AC.createGain();
+  melBus.connect(dly); dly.connect(fb); fb.connect(dly); dly.connect(dwet); dwet.connect(bus);
+  bgmChain = { out, bus, conv, wet, melBus, dly, fb, dwet };
+  applyBgmParams();
+}
+function applyBgmParams(){
+  if (!bgmChain) return;
+  const P = THICK_PARAM[bgmSong]; if (!P) return;
+  const song = SONGS[bgmSong];
+  bgmChain.bus.gain.value = P.bus;
+  bgmChain.out.gain.value = P.trim;
+  if (!impulseCache[bgmSong]) impulseCache[bgmSong] = makeImpulse(P.revLen);
+  bgmChain.conv.buffer = impulseCache[bgmSong];
+  bgmChain.wet.gain.value = P.revWet;
+  bgmChain.dly.delayTime.value = P.dlyBeats * 60 / song.tempo;
+  bgmChain.fb.gain.value = P.dlyFb;
+  bgmChain.dwet.gain.value = P.dlyWet;
 }
 
 /* ---- 風の音（サラサラ）：常時の環境音 ---- */
