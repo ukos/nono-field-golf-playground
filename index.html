@@ -223,7 +223,7 @@
 /* ============ 版チェック（ブラウザキャッシュで古いページが残る問題への対策） ============
    サーバー上の version.txt とこのページの版が違えば、新しいURLで開き直して最新版を取りに行く。
    公開のたびに PAGE_VER と version.txt を一緒に上げること。 */
-const PAGE_VER = "0.39.0";
+const PAGE_VER = "0.40.0";
 (function(){
   try {
     fetch("version.txt", { cache: "no-store" }).then(r => r.text()).then(v => {
@@ -364,12 +364,12 @@ const rand = rng(20261121);
    カメラとキャラ（ボール）の間に建物・木・岩が入ったら、その物体を半透明にして
    向こう側が見えるようにする（2026-11-22 ユーザー指示）。 */
 const occluders = [];   // { meshes:[...], mats:[{mat, base}], fade:1, goal:1 }
-function regOccluder(root){
+function regOccluder(root, lazy){
   const meshes = [], mats = [], seen = new Set();
   root.traverse(o => {
     if (o.isMesh){
       meshes.push(o);
-      if (!seen.has(o.material)){ seen.add(o.material); o.material.transparent = true; mats.push({ mat:o.material, base:o.material.opacity }); }
+      if (!seen.has(o.material)){ seen.add(o.material); if (!lazy) o.material.transparent = true; mats.push({ mat:o.material, base:o.material.opacity, lazy }); }
     }
   });
   if (meshes.length) occluders.push({ meshes, mats, fade:1, goal:1 });
@@ -400,7 +400,7 @@ function updateOccluders(){
   for (const u of occluders){
     if (Math.abs(u.goal - u.fade) > 0.005){
       u.fade += (u.goal - u.fade) * 0.3;
-      for (const e of u.mats) e.mat.opacity = e.base * u.fade;
+      for (const e of u.mats){ e.mat.opacity = e.base * u.fade; if (e.lazy) e.mat.transparent = u.fade < 0.985; }
     }
   }
 }
@@ -438,10 +438,11 @@ function wxBest(){ return weather ? WX_KINDS[weather.kind].best : 1; }
 function applyWeather(){
   if (!weather || !curDef) return;
   const w = WX_KINDS[weather.kind];
+  skinU.uDark.value = w.dark; cloudTint(w.dark);
   scene.fog.near = (curDef.fogNear || 180) * w.fog;
   scene.fog.far = (curDef.fogFar || 700) * w.fog;
   scene.background.set(curDef.sky).multiplyScalar(w.dark);
-  scene.fog.color.copy(scene.background);
+  scene.fog.color.set(skinOn.haze || curDef.sky).multiplyScalar(w.dark);   // 遠くのかすみは背景の絵の色に合わせる
   sun.intensity = curDef.sunI * (0.55 + 0.45 * w.dark);
   ensureRain();
   rainPts.visible = w.rain > 0;
@@ -501,31 +502,6 @@ function renderWxPill(){
   const lbl = Math.abs(rel) < 35 ? "追い風" : Math.abs(rel) > 145 ? "向かい風" : "横風";
   wxPillEl.innerHTML = icon + " " + w.label + " ・ <span id='wxArrow' style='transform:rotate(" + Math.round(rel - 90) + "deg)'>➤</span> " + lbl + " " + spdNow.toFixed(0) + " m/s" + (w.gust >= 0.45 ? "（突風）" : "");
 }
-/* 水面エフェクト（波紋テクスチャを流す） */
-const waterFx = [];
-let waterTexShared = null;
-function getWaterTex(){
-  if (waterTexShared) return waterTexShared;
-  const c = document.createElement("canvas"); c.width = c.height = 256;
-  const g = c.getContext("2d");
-  g.fillStyle = "#ffffff"; g.fillRect(0, 0, 256, 256);
-  for (let i = 0; i < 90; i++){
-    const y = Math.random() * 256, x = Math.random() * 256, len = 14 + Math.random() * 42;
-    g.strokeStyle = "rgba(160,205,255," + (0.25 + Math.random() * 0.4) + ")";
-    g.lineWidth = 1 + Math.random() * 2;
-    g.beginPath();
-    for (let s = 0; s <= 4; s++){ const px = x + len * s / 4, py = y + Math.sin(s * 1.7 + i) * 2.2; s ? g.lineTo(px, py) : g.moveTo(px, py); }
-    g.stroke();
-  }
-  for (let i = 0; i < 130; i++){
-    g.fillStyle = "rgba(255,255,255," + (0.3 + Math.random() * 0.5) + ")";
-    g.fillRect(Math.random() * 256, Math.random() * 256, 2, 2);
-  }
-  waterTexShared = new THREE.CanvasTexture(c);
-  waterTexShared.wrapS = waterTexShared.wrapT = THREE.RepeatWrapping;
-  return waterTexShared;
-}
-
 /* ============ 地形（ローポリ起伏）と当たり判定 ============
    groundH(x,z) が地形の高さの正本。地面メッシュ・物理・配置はすべてこれに従う。
    高さ関数・地面種別・水域はコースごとに buildCourse が差し替える。 */
@@ -765,34 +741,546 @@ function surfDusk(x, z){
   return "rough";
 }
 
-/* ============ コース構築 ============ */
-function buildGround(def){
-  const L = HOLE_LEN + 550, W = 500;
-  const geo = new THREE.PlaneGeometry(W, L, 110, Math.round(L / 4));
-  geo.rotateX(-Math.PI / 2);
-  const pos = geo.attributes.position;
-  const colors = new Float32Array(pos.count * 3);
-  const zOff = 290 - L / 2;
-  for (let i = 0; i < pos.count; i++){
-    const x = pos.getX(i), z = pos.getZ(i) + zOff;
-    pos.setY(i, curH(x, z));   // グリーンの起伏は地面メッシュには入れない（専用メッシュと物理だけが持つ）
-    pos.setZ(i, z);
-    const c = def.tintAt(x, z);
-    colors[i * 3] = c[0]; colors[i * 3 + 1] = c[1]; colors[i * 3 + 2] = c[2];
-  }
-  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-  geo.computeVertexNormals();
-  const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, color: 0x9fd08a }));
-  courseGroup.add(mesh);
-  new THREE.TextureLoader().load(def.tex + "?v=390", (tex) => {
-    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-    tex.repeat.set(def.repX, def.repY);
-    tex.magFilter = THREE.NearestFilter;
-    mesh.material.map = tex;
-    mesh.material.color.set(0xffffff);
-    mesh.material.needsUpdate = true;
-  }, undefined, () => { /* 読めなければ頂点カラーで表示 */ });
+/* ============ 立体地形の見た目（NONO GAMES 立体地形の標準 terrain-3d-standards.md を適用） ============
+   判定（curH・groundH・surfaceAt・水域・当たり判定）は一切変えず、見た目の地面だけを別に作る。
+   描く処理は1つで、コースごとの違いは SKINS の設定表に持つ。
+   崖では見た目と判定の高さがずれるため、ボールの近くだけ見た目を判定の高さへ寄せる（頂点側で計算）。 */
+const skinU = { uT:{ value:0 }, uBall:{ value:new THREE.Vector3(0, -999, 0) }, uDark:{ value:1 } };
+let skinOn = null;   // 今のコースの設定
+/* 0〜1 の滑らかなノイズ（256で繰り返す。描画側は同じ格子を画像にして読む） */
+const skinLat = (function(){ const R = rng(99173), a = new Float32Array(65536); for (let i = 0; i < 65536; i++) a[i] = R(); return a; })();
+function skinN(x, z){
+  const xi = Math.floor(x), zi = Math.floor(z); let fx = x - xi, fz = z - zi;
+  fx = fx * fx * (3 - 2 * fx); fz = fz * fz * (3 - 2 * fz);
+  const g = (i, j) => skinLat[((j & 255) << 8) | (i & 255)];
+  const a = g(xi, zi), b = g(xi + 1, zi), c = g(xi, zi + 1), d = g(xi + 1, zi + 1);
+  return a + (b - a) * fx + (c - a) * fz + (a - b - c + d) * fx * fz;
 }
+let skinNoiseT = null;
+function skinNoiseTex(){   // R：大きなむら、G：中くらい、B：細かい
+  if (skinNoiseT) return skinNoiseT;
+  const S = 256, d = new Uint8Array(S * S * 4);
+  const tn = (x, y, per, o) => {   // per で繰り返すノイズ
+    const xi = Math.floor(x), yi = Math.floor(y); let fx = x - xi, fy = y - yi; fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+    const g = (i, j) => skinLat[((((j % per) + o) & 255) << 8) | (((i % per) + o * 3) & 255)];
+    return (g(xi, yi) * (1 - fx) + g(xi + 1, yi) * fx) * (1 - fy) + (g(xi, yi + 1) * (1 - fx) + g(xi + 1, yi + 1) * fx) * fy;
+  };
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) for (let c = 0; c < 3; c++){
+    let v = 0, amp = 0.5, per = [8, 12, 24][c];
+    for (let o = 0; o < 4; o++){ v += amp * tn(x / S * per, y / S * per, per, 11 + c * 40 + o * 9); amp *= 0.5; per *= 2; }
+    d[(y * S + x) * 4 + c] = Math.max(0, Math.min(255, ((v / 0.9375 - 0.5) * 1.5 + 0.5) * 255)); d[(y * S + x) * 4 + 3] = 255;
+  }
+  const t = new THREE.DataTexture(d, S, S, THREE.RGBAFormat);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; t.needsUpdate = true;
+  return (skinNoiseT = t);
+}
+const skinTexCache = {};
+function skinTex(name){
+  if (skinTexCache[name]) return skinTexCache[name];
+  const t = new THREE.TextureLoader().load("tex/" + name + ".jpg?v=400");
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = Math.min(2, renderer.capabilities.getMaxAnisotropy());
+  return (skinTexCache[name] = t);
+}
+/* 水域の縁までの距離（内側が正）。縁は約0.4mだけノイズで崩す */
+function skinWaterD(x, z){
+  let d = -99;
+  if (skinOn.waterD) return skinOn.waterD(x, z);
+  for (const w of skinOn.pools || []) {
+    const c = 3.5, ax = Math.min(x - w.x0, w.x1 - x), az = Math.min(z - w.z0, w.z1 - z);   // 角は半径3.5mだけ丸める（判定は四角のまま）
+    d = Math.max(d, ax < c && az < c && w.x1 - w.x0 < 120 ? c - Math.hypot(c - ax, c - az) : Math.min(ax, az));
+  }
+  return d > -6 ? d + (skinN(x * 0.45 + 7, z * 0.45) - 0.5) * 0.9 : d;
+}
+/* 見た目の高さ。[0]＝判定どおりの高さ（小さな凹凸と水底だけ足す）、[1]＝崖の段や欠けまで入れた高さ、[2]＝崖らしさ */
+const _sk = [0, 0, 0];
+function skinShape(x, z){
+  const K = skinOn, h = curH(x, z), E = 2.4;
+  const gx = (curH(x + E, z) - curH(x - E, z)) / (2 * E), gz = (curH(x, z + E) - curH(x, z - E)) / (2 * E), sl = Math.hypot(gx, gz);
+  const free = smooth01(1.42, 1.8, greenS(x, z));              // グリーンとそのまわりは動かさない
+  const wd = skinWaterD(x, z);
+  let y0 = h + (skinN(x * 0.9, z * 0.9) - 0.5) * (K.bump != null ? K.bump : 0.09) * free;
+  if (wd > -1) y0 -= (K.dig || 1.5) * smooth01(-0.3, K.shore || 2.4, wd);
+  let y = y0, m = 0;
+  if (K.cliff){
+    const C = K.cliff;
+    m = smooth01(0.35, 0.95, sl) * free;
+    if (m > 0){
+      // 崖の線を入り組ませる：低い側の高さを読むと、崖は奥へ引っ込む（プレイする谷底へは張り出さない）
+      const along = Math.abs(gx) > Math.abs(gz) ? z : x, sd = x > 0 ? 50 : 0;
+      let j = (C.jut || 0) * smooth01(0.28, 0.74, skinN(along * 0.062 + sd, 3.3) * 0.72 + skinN(along * 0.19 + sd, 9.1) * 0.28);
+      if (K.fall && x < 0){ const n = 1 - smooth01(4.5, 9, Math.abs(z - K.fall.z)); j += (5 - j) * n; }
+      const hx = curH(x - gx / sl * j, z - gz / sl * j);
+      // 地層の段：棚と切り立った面をくり返す
+      const wp = (skinN(x * 0.045 + 5, z * 0.045) - 0.5) * 3.2, t = (hx + wp) / C.step, f = t - Math.floor(t);
+      const yt = (Math.floor(t) + smooth01(0.42, 0.9, f)) * C.step - wp;
+      const chip = (skinN(x * 0.55, z * 0.55 + hx * 0.3) - 0.5) * 1.1 + (skinN(x * 1.5, z * 1.5) - 0.5) * 0.45;
+      y = y0 + (Math.max(yt + chip, h * 0.18) - h) * m;
+    }
+  }
+  if (K.outer){   // プレイの届かない外側：台地のうねりと岩の山
+    const o = K.outer(x, z) * free; if (o){ y += o; m = Math.max(m, 0.01); }
+  }
+  if (K.fall && x < -28 && x > -80){   // 滝の上の流れ
+    const c = 1 - smooth01(1.6, 4.2, Math.abs(z - K.fall.z - Math.sin(x * 0.12) * 2.5 * smooth01(-34, -46, x)));
+    y -= 1.3 * c;
+  }
+  _sk[0] = y0; _sk[1] = y; _sk[2] = m;
+  return _sk;
+}
+/* 小物を置く高さ：新しい地面があるコースでは見た目の地面に合わせる（判定は groundH のまま） */
+function propY(x, z){ return skinOn ? skinShape(x, z)[1] + greenRelief(x, z) : groundH(x, z); }
+function skinMaterial(){
+  const K = skinOn, mat = new THREE.MeshLambertMaterial({ color:0xffffff });   // 網目が細かいので、光は頂点ごとの計算で足りる
+  mat.customProgramCacheKey = () => "golfskin2";
+  const col = (c, k) => ({ value: new THREE.Color(c).multiplyScalar(k) });
+  const U = Object.assign({ tN:{ value:skinNoiseTex() }, tFw:{ value:skinTex(K.fw) }, tRo:{ value:skinTex(K.rough) }, tSd:{ value:skinTex(K.side) }, tAl:{ value:skinTex(K.alt || K.fw) }, cAl:col(K.cAlt || 0xffffff, 1),
+    uK:{ value:new THREE.Vector4(K.tuft != null ? K.tuft : 0.8, K.glow || 0, K.mott != null ? K.mott : 1, K.edge != null ? K.edge : 0.75) }, uTx:{ value:new THREE.Vector4(K.sFw || 0.21, K.sRo || 0.17, K.sAl || 0.2, K.sSd || 0.06) },
+    cFw:col(K.cFw, 1), cRo:col(K.cRough, 1), cS1:col(K.cSide[0], 1), cS2:col(K.cSide[1], 1), cS3:col(K.cSide[2], 1) }, skinU);
+  mat.onBeforeCompile = sh => {
+    Object.assign(sh.uniforms, U);
+    sh.vertexShader = sh.vertexShader.replace("#include <common>", `#include <common>
+      attribute vec4 aS; uniform vec3 uBall; varying vec4 vS; varying vec3 vWp, vWn;`)
+      .replace("#include <begin_vertex>", `#include <begin_vertex>
+      vWp = transformed; vWn = normal; vS = aS;
+      transformed.y = mix(aS.z, transformed.y, smoothstep(3.0, 9.0, distance(vec3(position.x, aS.z, position.z), uBall)));`);
+    sh.fragmentShader = sh.fragmentShader.replace("#include <common>", `#include <common>
+      varying vec4 vS; varying vec3 vWp, vWn; uniform sampler2D tN, tFw, tRo, tSd, tAl; uniform vec3 cFw, cRo, cAl, cS1, cS2, cS3; uniform vec4 uK; uniform vec4 uTx; uniform float uT; vec3 sEm = vec3(0.0);
+      ${renderer.capabilities.isWebGL2 ? "vec3 TG(sampler2D s, vec2 u, vec2 a, vec2 b){ return textureGrad(s, u, a, b).rgb; }" : "vec3 TG(sampler2D s, vec2 u, vec2 a, vec2 b){ return texture2D(s, u).rgb; }"}`)
+      .replace("#include <map_fragment>", `
+      vec3 wn = normalize(vWn);
+      vec3 nA = texture2D(tN, vWp.xz * 0.011).rgb, nB = texture2D(tN, vWp.xz * 0.083 + 0.4).rgb;
+      float up = smoothstep(0.66, 0.86, wn.y + (nB.g - 0.5) * 0.25);
+      vec2 q = vWp.xz, su = abs(wn.x) > abs(wn.z) ? vWp.zy : vWp.xy;
+      vec3 dX = dFdx(vWp), dY = dFdy(vWp), top = vec3(0.0), sid = vec3(0.0);       /* 分岐の前に変化量を求める（標準 第9項） */
+      vec2 sX = abs(wn.x) > abs(wn.z) ? dX.zy : dX.xy, sY = abs(wn.x) > abs(wn.z) ? dY.zy : dY.xy;
+      float fm = smoothstep(0.38, 0.62, vS.x + (nB.b - 0.5) * uK.w);
+      float am = smoothstep(0.38, 0.62, vS.w + (nB.b - 0.5) * uK.w);
+      float tuft = smoothstep(0.54, 0.68, nA.g * 0.5 + nB.r * 0.5) * uK.x;         /* 乾いた土にまだらに残る草 */
+      if (up > 0.01){
+        vec3 ro = vec3(0.0), fw = vec3(0.0);
+        if (fm < 0.99) ro = TG(tRo, q * uTx.y, dX.xz * uTx.y, dY.xz * uTx.y) * cRo;
+        if (uK.y > 0.0) sEm = vec3(1.0, 0.24, 0.03) * smoothstep(0.17, 0.05, dot(ro, vec3(0.33))) * smoothstep(0.42, 0.75, nA.r + vS.y * 0.55) * (1.0 - fm * 0.85) * uK.y * (0.75 + 0.25 * sin(uT * 1.2 + nA.g * 15.0));   /* 溶岩の割れ目 */
+        if (fm + tuft > 0.01) fw = TG(tFw, q * uTx.x, dX.xz * uTx.x, dY.xz * uTx.x) * cFw;
+        top = mix(mix(ro, fw * vec3(0.92, 0.80, 0.60), tuft), fw, fm);
+        if (am > 0.01) top = mix(top, TG(tAl, q * uTx.z, dX.xz * uTx.z, dY.xz * uTx.z) * cAl, am);
+        top *= mix(1.0, 0.58 + 0.62 * nA.r + 0.34 * (nB.g - 0.5) + 0.10 * nA.b, uK.z);
+        top = mix(top, top * vec3(1.16, 1.02, 0.72), smoothstep(0.45, 0.75, nA.b) * 0.7 * step(0.01, uK.x));   /* 日に焼けた所 */
+      }
+      if (up < 0.99){
+        float bend = vWp.y + 3.0 * (nA.r - 0.5);
+        vec3 nS = texture2D(tN, su * vec2(0.06, 0.022)).rgb;
+        float ly = texture2D(tN, vec2(0.37, bend * 0.019)).g;                     /* 層ごとの色：赤土・黄土・白い層 */
+        vec3 lc = mix(cS1, cS2, smoothstep(0.36, 0.5, ly)); lc = mix(lc, cS3, smoothstep(0.6, 0.67, ly));
+        sid = TG(tSd, vec2(su.x * uTx.w, bend * uTx.w * 1.65), vec2(sX.x * uTx.w, sX.y * uTx.w * 1.65), vec2(sY.x * uTx.w, sY.y * uTx.w * 1.65)) * lc * (0.60 + 0.80 * nS.g);
+        sid *= 1.0 - 0.30 * smoothstep(0.55, 0.85, nS.b);                          /* 雨だれの染み */
+      }
+      diffuseColor.rgb = mix(sid, top, up);
+      diffuseColor.rgb *= 1.0 - 0.5 * vS.y;                                        /* 水ぎわの濡れ、木や建物の足元の影 */`)
+      .replace("#include <emissivemap_fragment>", "totalEmissiveRadiance += sEm;");
+  };
+  return mat;
+}
+/* 目の細かさを場所で変えた1枚の網目（遊ぶ所と崖は細かく、遠くは粗く） */
+function skinAxis(a, b, stepAt){ const r = [a]; let v = a; while (v < b){ v = Math.min(b, v + stepAt(v)); r.push(v); } return r; }
+let skinGrid = null;
+function buildSkinGround(){
+  const K = skinOn, zEnd = 290 - (HOLE_LEN + 550);
+  const xs = skinAxis(-250, 250, K.stepX), zs = skinAxis(zEnd, 290, K.stepZ);
+  const nx = xs.length, nz = zs.length, pos = new Float32Array(nx * nz * 3), aS = new Float32Array(nx * nz * 4), idx = new Uint32Array((nx - 1) * (nz - 1) * 6);
+  const fwS = K.fwSurf || ["fairway"], alS = K.altSurf || [];
+  const at = (x, z) => { const t = curSurfFn(x, z); return fwS.includes(t) || t === "green" ? 1 : alS.includes(t) ? 1000 : 0; };
+  let q = 0;
+  for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++){
+    const k = j * nx + i, x = xs[i], z = zs[j], s = skinShape(x, z);
+    pos[k * 3] = x; pos[k * 3 + 1] = s[1]; pos[k * 3 + 2] = z;
+    const t = at(x, z) * 2 + at(x - 0.9, z) + at(x + 0.9, z) + at(x, z - 0.9) + at(x, z + 0.9), al = K.moss && t === 0 ? smooth01(0.66 - K.moss * 0.3, 0.8 - K.moss * 0.3, skinN(x * 0.07 + 13, z * 0.07)) : Math.floor(t / 1000) / 6;
+    aS[k * 4] = Math.max((t % 1000) / 6, 1 - smooth01(1.36, 1.6, greenS(x, z))); aS[k * 4 + 2] = s[0]; aS[k * 4 + 3] = al;
+    const wd = skinWaterD(x, z); aS[k * 4 + 1] = wd > -3 ? smooth01(-1.6, 0.5, wd) : 0;
+    if (i < nx - 1 && j < nz - 1){ idx[q++] = k; idx[q++] = k + nx; idx[q++] = k + 1; idx[q++] = k + 1; idx[q++] = k + nx; idx[q++] = k + nx + 1; }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute("aS", new THREE.BufferAttribute(aS, 4));
+  geo.setIndex(new THREE.BufferAttribute(idx, 1));
+  geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, skinMaterial());
+  m.frustumCulled = false; m.userData.skin = true;
+  courseGroup.add(m);
+  skinGrid = { xs, zs, aS };
+}
+/* 岩：正二十面体を細かくして、平らに割れた面を作る。形は世界座標で焼き、地面と同じ質感を貼る */
+const skinRockBase = {};
+function skinRockInto(P, N, A, x, y, z, s, seed, detail){
+  const base = skinRockBase[detail] || (skinRockBase[detail] = new THREE.IcosahedronGeometry(1, detail).attributes.position.array);
+  const R = rng(seed), cuts = [];
+  for (let i = 0; i < 9; i++){ const u = R() * 2 - 1, a = R() * 6.283, r = Math.sqrt(1 - u * u); cuts.push([Math.cos(a) * r, u, Math.sin(a) * r, 0.62 + R() * 0.3]); }
+  const sx = 0.9 + R() * 0.3, sy = 0.72 + R() * 0.25, sz = 0.9 + R() * 0.3, v = [];
+  for (let i = 0; i < base.length; i += 3){
+    let a = base[i], b = base[i + 1], c = base[i + 2];
+    for (const t of cuts){ const d = a * t[0] + b * t[1] + c * t[2]; if (d > t[3]){ const e = (d - t[3]) * 0.92; a -= t[0] * e; b -= t[1] * e; c -= t[2] * e; } }
+    const k = 1 + (skinN(a * 3 + seed % 97, c * 3 + b * 3) - 0.5) * 0.14;
+    v.push(x + a * k * sx * s, y + b * k * sy * s, z + c * k * sz * s);
+  }
+  for (let i = 0; i < v.length; i += 9){
+    const ux = v[i + 3] - v[i], uy = v[i + 4] - v[i + 1], uz = v[i + 5] - v[i + 2], wx = v[i + 6] - v[i], wy = v[i + 7] - v[i + 1], wz = v[i + 8] - v[i + 2];
+    let a = uy * wz - uz * wy, b = uz * wx - ux * wz, c = ux * wy - uy * wx; const l = Math.hypot(a, b, c) || 1; a /= l; b /= l; c /= l;
+    for (let t = 0; t < 9; t += 3){ P.push(v[i + t], v[i + t + 1], v[i + t + 2]); N.push(a, b, c); A.push(0, 0, v[i + t + 1], 0); }
+  }
+}
+function skinRockMesh(P, N, A){
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(P, 3)); g.setAttribute("normal", new THREE.Float32BufferAttribute(N, 3)); g.setAttribute("aS", new THREE.Float32BufferAttribute(A, 4));
+  const m = new THREE.Mesh(g, skinMaterial()); courseGroup.add(m); return m;
+}
+function skinRock(x, z, s){
+  const P = [], N = [], A = [];
+  skinRockInto(P, N, A, x, propY(x, z) + 0.45 * s, z, 1.42 * s, Math.floor(Math.abs(x * 131 + z * 71)) + 3, 3);
+  return skinRockMesh(P, N, A);
+}
+/* 崖の足元に散らばる小石（飾り。当たり判定なし、ボールの邪魔に見えない大きさまで） */
+function skinPebbles(n, at, big){
+  const R = rng(3107), P = [], N = [], A = [];
+  for (let i = 0; i < n; i++){
+    const p = at(R); if (!p) continue;
+    if (skinWaterD(p[0], p[1]) > -0.5 || greenS(p[0], p[1]) < 1.6) continue;
+    const s = (p[2] || 0.2) * (0.5 + R() * R() * 1.3); skinRockInto(P, N, A, p[0], propY(p[0], p[1]) + s * 0.12, p[1], s, 500 + i, 1);
+  }
+  skinRockMesh(P, N, A);
+}
+/* 水面：1枚の板。底の色が透け、斜めから見るほど空の色を映し、さざ波が動く */
+function skinWaterMat(kind){
+  return new THREE.ShaderMaterial({ transparent:true, fog:true, side: THREE.DoubleSide, depthWrite:false,
+    uniforms: Object.assign(THREE.UniformsUtils.clone(THREE.UniformsLib.fog), { uR:{ value:new THREE.Vector4(-9e3, 9e3, -9e3, 9e3) }, uFoam:{ value:0 }, tN:{ value:skinNoiseTex() }, uT:skinU.uT, uDark:skinU.uDark, cDeep:{ value:new THREE.Color(skinOn.cWater[0]) }, cSky:{ value:new THREE.Color(skinOn.cWater[1]) } }),
+    vertexShader: `varying vec3 vWp; varying vec2 vUv;\n#include <fog_pars_vertex>\nvoid main(){ vUv = uv; vWp = (modelMatrix * vec4(position, 1.0)).xyz; vec4 mvPosition = viewMatrix * vec4(vWp, 1.0); gl_Position = projectionMatrix * mvPosition;\n#include <fog_vertex>\n}`,
+    fragmentShader: kind === "lava" ? `varying vec3 vWp; uniform sampler2D tN; uniform float uT;\n#include <common>\n#include <fog_pars_fragment>\nvoid main(){
+      vec2 p = vWp.xz * vec2(0.045, 0.05), w = (texture2D(tN, p * 0.7 + vec2(uT * 0.003, 0.0)).rg - 0.5) * 0.2;
+      float h = texture2D(tN, p + w - vec2(0.0, uT * 0.006)).r * 0.6 + texture2D(tN, p * 2.3 - w - vec2(uT * 0.008, 0.0)).g * 0.4;
+      vec3 c = mix(mix(vec3(1.0, 0.62, 0.12), vec3(1.0, 0.26, 0.03), smoothstep(0.34, 0.5, h)), vec3(0.16, 0.035, 0.025), smoothstep(0.52, 0.62, h) * 0.92);
+      c += vec3(1.0, 0.35, 0.05) * smoothstep(0.035, 0.0, abs(h - 0.54)) * 0.6;
+      gl_FragColor = vec4(c, 1.0);
+      #include <fog_fragment>
+    }` : kind === "fall" ? `varying vec3 vWp; varying vec2 vUv; uniform sampler2D tN; uniform float uT, uDark; uniform vec3 cDeep, cSky;\n#include <common>\n#include <fog_pars_fragment>\nvoid main(){
+      float a = texture2D(tN, vec2(vUv.x * 0.9, vUv.y * 0.9 - uT * 0.11)).b, b = texture2D(tN, vec2(vUv.x * 1.7 + 0.3, vUv.y * 0.5 - uT * 0.17)).g;
+      float st = smoothstep(0.32, 0.72, a * 0.55 + b * 0.45), e = min(vUv.x, 1.0 - vUv.x) * 2.0;
+      vec3 c = mix(cSky * 0.72, vec3(0.93, 0.97, 0.98), st);
+      gl_FragColor = vec4(c * uDark, smoothstep(0.0, 0.42, e + (b - 0.5) * 0.7) * (0.55 + 0.42 * st));
+      #include <fog_fragment>
+    }` : `varying vec3 vWp; uniform sampler2D tN; uniform float uT, uDark, uFoam; uniform vec4 uR; uniform vec3 cDeep, cSky;\n#include <common>\n#include <fog_pars_fragment>\nvoid main(){
+      vec2 q = vWp.xz; vec3 a = texture2D(tN, q * 0.045 + vec2(uT * 0.012, uT * 0.004)).rgb, b = texture2D(tN, q * 0.07 - vec2(uT * 0.008, uT * 0.013)).rgb;
+      vec3 n = normalize(vec3((a.b - b.g) * 0.5, 1.0, (a.g - b.b) * 0.5)), v = normalize(cameraPosition - vWp);
+      float fr = pow(1.0 - max(0.0, dot(n, v)), 2.6);
+      vec3 c = mix(cDeep * (0.8 + 0.5 * a.r), cSky, clamp(fr, 0.0, 0.85));
+      c += vec3(1.0, 0.95, 0.85) * pow(max(0.0, dot(reflect(-v, n), normalize(vec3(60.0, 120.0, 40.0)))), 90.0) * 0.5;
+      c += vec3(0.10) * smoothstep(0.045, 0.0, abs(a.b - b.b));
+      float d = min(min(q.x - uR.x, uR.y - q.x), min(q.y - uR.z, uR.w - q.y)) + (b.r - 0.5) * 3.0;   /* 岸からの距離 */
+      c = mix(c, c * vec3(1.25, 1.5, 1.35) + vec3(0.03, 0.09, 0.08), smoothstep(16.0, 1.0, d) * uFoam);
+      float w1 = 2.2 + 1.8 * sin(uT * 0.55 + a.r * 2.0), w2 = 8.0 + 2.5 * sin(uT * 0.4 + 2.0 + b.g * 3.0);
+      float fo = (smoothstep(1.1, 0.0, abs(d - w1)) + 0.55 * smoothstep(0.7, 0.0, abs(d - w2))) * smoothstep(0.35, 0.6, a.b * 0.6 + b.b * 0.5) * uFoam;
+      c = mix(c, vec3(0.93, 0.97, 0.98), clamp(fo, 0.0, 0.9));
+      gl_FragColor = vec4(c * uDark, max(0.72 + 0.25 * fr, fo));
+      #include <fog_fragment>
+    }` });
+}
+function skinWater(w, y, foam){
+  const big = w.x1 - w.x0 > 120, cx = (w.x0 + w.x1) / 2, cz = (w.z0 + w.z1) / 2, g = new THREE.PlaneGeometry(w.x1 - w.x0 + 2, w.z1 - w.z0 + 2, big ? 1 : 8, big ? 1 : 8);
+  if (!big){ const p = g.attributes.position; for (let i = 0; i < p.count; i++) p.setZ(i, curH(cx + p.getX(i), cz - p.getY(i))); }   // 斜面の池は斜面に沿わせる
+  const m = new THREE.Mesh(g, skinWaterMat(skinOn.lava ? "lava" : "flat"));
+  m.material.uniforms.uR.value.set(w.x0, w.x1, w.z0, w.z1); m.material.uniforms.uFoam.value = foam || 0;
+  m.rotation.x = -Math.PI / 2; m.position.set((w.x0 + w.x1) / 2, y, (w.z0 + w.z1) / 2); courseGroup.add(m); return m;
+}
+/* 滝：見た目の崖に沿って流れ落ちる帯 */
+function skinFall(){
+  const F = skinOn.fall, nu = 10, P = [], V = [], I = [], xs = skinAxis(-78, F.foot, () => 0.35), top = [];
+  for (let i = 0; i <= nu; i++){
+    const o = (i / nu - 0.5) * 2; let len = 0, py = null; const col = [];
+    for (let k = 0; k < xs.length; k++){
+      const x = xs[k], c = Math.sin(x * 0.12) * 2.5 * smooth01(-34, -46, x), z = F.z + c + o * (2.5 + 0.7 * smooth01(-30, -18, x));
+      let y = F.y;                                               // 幅の中で一番高い所をなめる（帯がちぎれない）
+      for (let e = -1; e <= 1.01; e += 0.2) for (const dx of [-0.5, 0]) y = Math.max(y, skinShape(x + dx, F.z + c + e * (x < -40 ? 0.8 : 3.4))[1] + (x < -40 ? 0.7 : 0.4));
+      if (py !== null){ y = Math.min(y, py); len += Math.hypot(0.35, y - py); }   // 水は上らない
+      py = y; col.push([x, y, z, len]);
+    }
+    top.push(col);
+  }
+  for (let k = 0; k < xs.length; k++) for (let i = 0; i <= nu; i++){
+    const c = top[i][k]; P.push(c[0], c[1], c[2]); V.push(i / nu, -c[3] * 0.09 * -1);
+    if (k < xs.length - 1 && i < nu){ const a = k * (nu + 1) + i; I.push(a, a + 1, a + nu + 1, a + 1, a + nu + 2, a + nu + 1); }
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(P, 3)); g.setAttribute("uv", new THREE.Float32BufferAttribute(V, 2)); g.setIndex(I);
+  const m = new THREE.Mesh(g, skinWaterMat("fall")); m.renderOrder = 2; courseGroup.add(m);
+}
+/* 木や建物の足元を、地面側に焼き込んだ影で暗くする（配置が終わってから1回） */
+function skinGroundShade(){
+  const { xs, zs, aS } = skinGrid, nx = xs.length;
+  const lo = (a, v) => { let l = 0, h = a.length; while (l < h){ const m = (l + h) >> 1; if (a[m] < v) l = m + 1; else h = m; } return l; };
+  for (const c of colliders){
+    if (movers.some(m => m.col === c)) continue;
+    const box = c.hw !== undefined, rx = box ? c.hw + 5 : c.r * 2.3, rz = box ? c.hd + 5 : c.r * 2.3, ox = box ? -2 : -c.r * 0.55, oz = box ? -1.5 : -c.r * 0.35;   // 太陽と反対側へ少し伸ばす
+    for (let j = lo(zs, c.z + oz - rz); j < zs.length && zs[j] <= c.z + oz + rz; j++) for (let i = lo(xs, c.x + ox - rx); i < nx && xs[i] <= c.x + ox + rx; i++){
+      const dx = xs[i] - c.x - ox, dz = zs[j] - c.z - oz;
+      const d = box ? Math.max(0, Math.hypot(Math.max(0, Math.abs(dx) - c.hw), Math.max(0, Math.abs(dz) - c.hd)) / 5) : Math.hypot(dx / rx, dz / rz);
+      const k = (j * nx + i) * 4 + 1; aS[k] = Math.max(aS[k], 0.95 * (1 - smooth01(0.1, 1, d)));
+    }
+  }
+}
+/* ---- 木：葉・枝・幹を1つの形にまとめ、1枚の絵（tree_atlas）を貼る ----
+   大きさは当たり判定（樹冠 1.5s、幹 0.55s、高さ 8.5s）に合わせる。葉の光は樹冠の丸みで受ける。 */
+const treeGeoCache = {};
+function treeGeo(kind, vr){
+  const key = kind + vr; if (treeGeoCache[key]) return treeGeoCache[key];
+  const R = rng(700 + vr * 37 + kind.length * 101), P = [], N = [], U = [], C = [], I = [];
+  const CELL = { leaf:[0, 0, 0.5, 0.5], fir:[0.5, 0, 0.5, 0.5], palm:[0, 0.5, 0.5, 0.25], bam:[0, 0.75, 0.5, 0.25] };
+  const card = (o, a, b, cell, nrm, sh0, sh1) => {   // o：根元の中央、a：伸びる向き、b：幅の半分
+    const c = CELL[cell], n = P.length / 3;
+    for (const [u, v] of [[0, -1], [1, -1], [1, 1], [0, 1]]){
+      const p = [o[0] + a[0] * u + b[0] * v, o[1] + a[1] * u + b[1] * v, o[2] + a[2] * u + b[2] * v];
+      P.push(p[0], p[1], p[2]); const q = nrm(p), l = Math.hypot(q[0], q[1], q[2]) || 1; N.push(q[0] / l, q[1] / l, q[2] / l);
+      U.push(c[0] + c[2] * (0.015 + 0.97 * u), 1 - (c[1] + c[3] * (v * 0.48 + 0.5))); const s = sh0 + (sh1 - sh0) * u; C.push(s, s, s);
+    }
+    I.push(n, n + 1, n + 2, n, n + 2, n + 3, n + 2, n + 1, n, n + 3, n + 2, n);   // 両面
+  };
+  const limb = (a, b, r0, r1, seg, sh, tint) => {   // 幹・枝
+    const n = P.length / 3, d = new THREE.Vector3(b[0] - a[0], b[1] - a[1], b[2] - a[2]), L = d.length(); d.normalize();
+    const s = new THREE.Vector3(0, 0, 1).cross(d); if (s.lengthSq() < 0.01) s.set(1, 0, 0); s.normalize(); const t = d.clone().cross(s);
+    for (let k = 0; k < 2; k++) for (let i = 0; i <= seg; i++){
+      const w = i / seg * 6.2832, x = Math.cos(w), y = Math.sin(w), r = k ? r1 : r0, q = k ? b : a, nx = s.x * x + t.x * y, ny = s.y * x + t.y * y, nz = s.z * x + t.z * y;
+      P.push(q[0] + nx * r, q[1] + ny * r, q[2] + nz * r); N.push(nx, ny, nz); U.push(0.52 + 0.46 * i / seg, 0.02 + 0.46 * Math.min(1, k * L / 4)); C.push(sh * tint[0], sh * tint[1], sh * tint[2]);
+    }
+    for (let i = 0; i < seg; i++){ const q = n + i, w = q + seg + 1; I.push(q, q + 1, w, q + 1, w + 1, w, q, w, q + 1, q + 1, w, w + 1); }
+  };
+  const BK = [1, 1, 1];
+  if (kind === "fir"){
+    limb([0, -0.3, 0], [0, 7.6, 0], 0.34, 0.04, 7, 0.8, BK);
+    const nr = p => [p[0], 0.9, p[2]];
+    for (let k = 0; k < 10; k++){
+      const f = k / 9, y = 1.7 + f * 6.0, r = 2.25 * (1 - f * 0.86), m = k < 5 ? 7 : k < 8 ? 6 : 4;
+      for (let i = 0; i < m; i++){
+        const a = (i + (k % 2) * 0.5 + R() * 0.3) / m * 6.2832, c = Math.cos(a), s = Math.sin(a), l = r * (0.88 + R() * 0.24), w = Math.max(0.42, l * 0.55), dr = 0.42 + R() * 0.16, roll = (i % 2 ? 1 : -1) * (0.35 + R() * 0.3);
+        card([c * 0.02, y, s * 0.02], [c * l, -l * dr, s * l], [-s * w * Math.cos(roll), w * Math.sin(roll), c * w * Math.cos(roll)], "fir", nr, 0.5 + f * 0.2, 0.98 + f * 0.25);
+      }
+    }
+    for (let i = 0; i < 3; i++){ const a = i * 1.05; card([0, 7.0, 0], [0, 1.6, 0], [Math.cos(a) * 0.42, 0, Math.sin(a) * 0.42], "fir", nr, 1.0, 1.25); }
+  } else if (kind === "broad" || kind === "jungle"){
+    const J = kind === "jungle", cy = J ? 6.0 : 5.3, rx = J ? 2.7 : 2.25, ry = J ? 2.2 : 2.5;
+    limb([0, -0.3, 0], [0.12, 2.6, 0.05], 0.5, 0.3, 8, 0.85, BK); limb([0.12, 2.5, 0.05], [-0.1, cy, 0], 0.3, 0.14, 6, 0.7, BK);
+    for (let i = 0; i < 4; i++){ const a = i * 1.57 + R(); limb([0.08, 2.4 + i * 0.35, 0.03], [Math.cos(a) * rx * 0.6, cy - 0.7 + R(), Math.sin(a) * rx * 0.6], 0.16, 0.05, 5, 0.7, BK); }
+    // 大小の葉のかたまりを寄せて、丸すぎない樹形にする
+    const cl = [[0, cy + ry * 0.42, 0, 1.25]], q0 = R() * 6.28, m = J ? 6 : 5;
+    for (let i = 0; i < m; i++){ const a = q0 + i / m * 6.2832 + R() * 0.5, d = rx * (0.52 + R() * 0.16); cl.push([Math.cos(a) * d, cy - ry * (0.42 - R() * 0.62), Math.sin(a) * d, 0.92 + R() * 0.4]); }
+    if (J) cl.push([0.5, cy - ry * 0.9, -0.4, 0.9]);
+    for (const [ox, oy, oz, cr0] of cl){
+      const nr = p => [(p[0] - ox) * 0.7 + ox * 0.5, (p[1] - oy) * 0.7 + (oy - cy) * 0.4 + 0.45, (p[2] - oz) * 0.7 + oz * 0.5], M = cr0 > 1.15 ? 9 : 7;
+      for (let i = 0; i < M; i++){
+        const u = 1 - (i + 0.5) / M * 1.7, q = Math.sqrt(Math.max(0, 1 - u * u)), a = i * 2.39996 + R() * 0.5, k = cr0 * 0.62;
+        const x = ox + Math.cos(a) * q * k, y = oy + u * k * 0.85, z = oz + Math.sin(a) * q * k, w = cr0 * (0.72 + R() * 0.2);
+        const f = new THREE.Vector3(Math.cos(a) * q + (R() - 0.5) * 0.9, u * 0.7 + (R() - 0.5) * 0.6, Math.sin(a) * q + (R() - 0.5) * 0.9).normalize(), e = new THREE.Vector3(-f.z, 0, f.x).normalize(), g = f.clone().cross(e);
+        const sh = 0.5 + 0.3 * (u * 0.5 + 0.5) + 0.22 * smooth01(cy - ry, cy + ry, y) + R() * 0.1, rr = (R() - 0.5) * 1.4, cr = Math.cos(rr), sr = Math.sin(rr), ax = e.clone().multiplyScalar(cr).addScaledVector(g, sr), bx = g.clone().multiplyScalar(-cr).addScaledVector(e, sr);
+        if (bx.y > 0) bx.negate();
+        card([x - ax.x * w, y - ax.y * w, z - ax.z * w], [ax.x * 2 * w, ax.y * 2 * w, ax.z * 2 * w], [bx.x * w, bx.y * w, bx.z * w], "leaf", nr, sh, sh);
+      }
+    }
+  } else if (kind === "palm"){
+    let p = [0, -0.3, 0]; const bend = 1.1 + R() * 0.9;
+    for (let i = 1; i <= 7; i++){ const t = i / 7, q = [bend * t * t, -0.3 + 7.1 * t, 0.25 * Math.sin(t * 3)]; limb(p, q, 0.3 - 0.13 * (t - 1 / 7), 0.36 - 0.15 * t, 7, 0.95, [1.15, 1.05, 0.9]); p = q; }
+    const nr = q => [(q[0] - p[0]) * 0.5, 1, (q[2] - p[2]) * 0.5];
+    for (let i = 0; i < 13; i++){
+      const a = i / 13 * 6.2832 * 2.0 + R() * 0.3, c = Math.cos(a), s = Math.sin(a), up = i < 5 ? 0.75 : i < 9 ? 0.3 : -0.25, L = 1.15;
+      let o = [p[0], p[1] - 0.05, p[2]], sl = up;   // 葉は3つに折って垂らす
+      for (let k = 0; k < 3; k++){
+        const n = P.length / 3, w = 0.44, q = [o[0] + c * L, o[1] + sl * L, o[2] + s * L], sh = 0.72 + 0.12 * k + (up > 0.5 ? 0.12 : 0);
+        for (const [e, u] of [[o, k / 3], [q, (k + 1) / 3]]) for (const v of [-1, 1]){ P.push(e[0] - s * w * v, e[1] - 0.12, e[2] + c * w * v); const m = nr(e), l = Math.hypot(...m); N.push(m[0] / l, m[1] / l, m[2] / l); U.push(0.5 * (0.02 + u * 0.96), 0.5 - 0.25 * (v * 0.48 + 0.5)); C.push(sh, sh, sh); }
+        I.push(n, n + 2, n + 1, n + 1, n + 2, n + 3, n + 1, n + 2, n, n + 3, n + 2, n + 1); o = q; sl -= 0.62;
+      }
+    }
+  } else if (kind === "dead"){
+    const T = [0.5, 0.45, 0.45], grow = (a, d, L, r, k) => {
+      const b = [a[0] + d[0] * L, a[1] + d[1] * L, a[2] + d[2] * L]; limb(a, b, r, r * 0.6, k > 1 ? 7 : 5, 0.9, T); if (!k) return;
+      for (let i = 0; i < 2 + (k > 1 ? 1 : 0); i++){ const w = R() * 6.2832, q = 0.55 + R() * 0.5, e = [d[0] * 0.7 + Math.cos(w) * q, d[1] * 0.75 + 0.15, d[2] * 0.7 + Math.sin(w) * q], l = Math.hypot(...e); grow(b, [e[0] / l, e[1] / l, e[2] / l], L * (0.55 + R() * 0.25), r * 0.58, k - 1); }
+    };
+    grow([0, -0.3, 0], [0.06, 1, 0.04], 3.2, 0.46, 3);
+  } else if (kind === "bamboo"){
+    const nr = p => [p[0], 0.8, p[2]];
+    for (let i = 0; i < 5; i++){
+      const a = i * 1.257 + R(), x = Math.cos(a) * 0.55 * R() + Math.cos(a) * 0.15, z = Math.sin(a) * 0.55 * R() + Math.sin(a) * 0.15, h = 7.4 + R() * 2.6, lx = Math.cos(a) * 1.1, lz = Math.sin(a) * 1.1;
+      let q = [x, -0.2, z];
+      for (let k = 1; k <= 6; k++){ const t = k / 6, e = [x + lx * t * t * t, h * t, z + lz * t * t * t]; limb(q, e, 0.105 - 0.05 * (t - 1 / 6), 0.092 - 0.05 * t, 5, k % 2 ? 1 : 0.9, [0.75, 1.75, 0.55]);
+        if (k > 2) for (let m = 0; m < 3; m++){ const w = R() * 6.2832, l = 1.5 + R() * 0.5; card([e[0], e[1] - R() * 0.8, e[2]], [Math.cos(w) * l, -0.35 * l, Math.sin(w) * l], [-Math.sin(w) * 0.35, 0.62, Math.cos(w) * 0.35], "bam", nr, 0.75 + t * 0.15, 0.95 + t * 0.2); }
+        q = e; }
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(P, 3)); g.setAttribute("normal", new THREE.Float32BufferAttribute(N, 3));
+  g.setAttribute("uv", new THREE.Float32BufferAttribute(U, 2)); g.setAttribute("color", new THREE.Float32BufferAttribute(C, 3)); g.setIndex(I);
+  g.userData.keep = true;   // コースをまたいで使い回す
+  return (treeGeoCache[key] = g);
+}
+function pngTex(name){
+  if (skinTexCache[name]) return skinTexCache[name];
+  return (skinTexCache[name] = new THREE.TextureLoader().load("tex/" + name + ".png?v=400", () => { if (name === "clouds") for (const c of clouds){ c.material.map.image = skinTexCache.clouds.image; c.material.map.needsUpdate = true; } }));
+}
+function treeMat(tint){
+  const m = new THREE.MeshLambertMaterial({ map:pngTex(skinOn.snowy ? "tree_atlas_snow" : "tree_atlas"), vertexColors:true, color:tint });
+  m.customProgramCacheKey = () => "golftree1";
+  m.onBeforeCompile = sh => {   // 透けるときも葉の形で切り抜く（絵の透明度だけで判定）
+    sh.fragmentShader = sh.fragmentShader.replace("#include <map_fragment>", "vec4 tc = texture2D(map, vUv); if (tc.a < 0.38) discard; diffuseColor.rgb *= tc.rgb;");
+  };
+  return m;
+}
+function treeTint(R){ const c = new THREE.Color(skinOn.cTree || 0xffffff), k = 0.82 + R() * 0.34, w = (R() - 0.5) * 0.16; return c.setRGB(c.r * k * (1 + w), c.g * k, c.b * k * (1 - w)); }
+function putTree(kind, x, z, s, ry){
+  const R = rng(Math.floor(Math.abs(x * 97 + z * 57)) + 11), mix = skinOn.mix && kind === skinOn.tree && R() < skinOn.mix[1] ? skinOn.mix[0] : kind, m = new THREE.Mesh(treeGeo(mix, Math.floor(R() * 3)), treeMat(treeTint(R)));
+  m.position.set(x, propY(x, z), z); m.scale.setScalar(s); m.rotation.y = ry; courseGroup.add(m);
+  regOccluder(m, true); return m;
+}
+/* 遠くの丘の木立（飾り。プレイの届く範囲の外だけに置き、まとめて1回で描く） */
+function skinCrowd(kind, n, d0, d1, s0, seed){
+  const R = rng(seed || 41), g = treeGeo(kind, 1), im = new THREE.InstancedMesh(g, treeMat(new THREE.Color(skinOn.cTree || 0xffffff).multiplyScalar(0.86)), n), M = new THREE.Matrix4(), Q = new THREE.Quaternion(), Y = new THREE.Vector3(0, 1, 0);
+  let c = 0;
+  for (let t = 0; t < n * 12 && c < n; t++){
+    const x = (R() - 0.5) * 480, z = 100 - R() * (HOLE_LEN + 230), d = skinPathD(x, z); if (d < d0 || d > d1 || skinWaterD(x, z) > -3 || skinN(x * 0.03, z * 0.03 + 60) < 0.38) continue;
+    const s = s0 * (0.8 + R() * 0.7); M.compose(new THREE.Vector3(x, skinShape(x, z)[1], z), Q.setFromAxisAngle(Y, R() * 6.28), new THREE.Vector3(s, s, s)); im.setMatrixAt(c++, M);
+  }
+  im.count = c; im.frustumCulled = false; courseGroup.add(im);
+}
+/* 葦や下草：1枚の形にまとめて1回で描く */
+function skinReeds(list, c0, c1){
+  const P = [], N = [], C = [], a = new THREE.Color(c0), b = new THREE.Color(c1);
+  for (const [x, z, s] of list){
+    const R = rng(Math.floor(Math.abs(x * 17 + z * 11)) + 9000), y = propY(x, z) - 0.1;
+    for (let i = 0; i < 15; i++){
+      const h = (1.1 + R() * 1.0) * s, px = x + (R() - 0.5) * 1.5 * s, pz = z + (R() - 0.5) * 1.5 * s, w = R() * 3.14, dx = Math.cos(w) * 0.045 * s, dz = Math.sin(w) * 0.045 * s, lx = (R() - 0.5) * 0.7 * s, lz = (R() - 0.5) * 0.7 * s, k = 0.75 + R() * 0.4;
+      const v = [[px - dx, y, pz - dz, a], [px + dx, y, pz + dz, a], [px + lx, y + h, pz + lz, b]];
+      for (const o of [[0, 1, 2], [2, 1, 0]]) for (const t of o){ const q = v[t]; P.push(q[0], q[1], q[2]); N.push(0, 1, 0); C.push(q[3].r * k, q[3].g * k, q[3].b * k); }
+    }
+  }
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(P, 3)); g.setAttribute("normal", new THREE.Float32BufferAttribute(N, 3)); g.setAttribute("color", new THREE.Float32BufferAttribute(C, 3));
+  courseGroup.add(new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors:true })));
+}
+/* ---- 建物：窓のある壁。昼は空を映す窓、夜は灯った窓 ---- */
+let facadeT = null;
+function facadeTex(){
+  if (facadeT) return facadeT;
+  const mk = () => { const c = document.createElement("canvas"); c.width = c.height = 512; return c; }, A = mk(), B = mk(), a = A.getContext("2d"), b = B.getContext("2d"), R = rng(515);
+  a.fillStyle = "#e9e9e6"; a.fillRect(0, 0, 512, 512); b.fillStyle = "#000"; b.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 2600; i++){ a.fillStyle = "rgba(90,95,105," + R() * 0.07 + ")"; a.fillRect(R() * 512, R() * 512, 2 + R() * 26, 2); }
+  for (let j = 0; j < 8; j++){
+    a.fillStyle = "rgba(60,66,80,.35)"; a.fillRect(0, j * 64 + 58, 512, 4); a.fillStyle = "rgba(255,255,255,.55)"; a.fillRect(0, j * 64 + 55, 512, 3);
+    for (let i = 0; i < 8; i++){
+      const x = i * 64 + 9, y = j * 64 + 12, g = a.createLinearGradient(0, y, 0, y + 38), v = R();
+      g.addColorStop(0, v < 0.5 ? "#51657f" : "#3f526c"); g.addColorStop(0.55, "#7f95ab"); g.addColorStop(1, "#33435a");
+      a.fillStyle = "#8b9099"; a.fillRect(x - 3, y - 3, 52, 44); a.fillStyle = g; a.fillRect(x, y, 46, 38); a.fillStyle = "#99a0a8"; a.fillRect(x + 22, y, 3, 38);
+      if (v > 0.72){ a.fillStyle = "rgba(235,228,210,.75)"; a.fillRect(x, y, 46, 8 + R() * 20); }
+      a.fillStyle = "rgba(40,45,60,.4)"; a.fillRect(x, y, 46, 4);
+      if (R() < 0.42){ b.fillStyle = ["#ffd58a", "#ffe9bd", "#ffc46a", "#cfe3ff"][Math.floor(R() * 4)]; b.globalAlpha = 0.45 + R() * 0.55; b.fillRect(x, y, 22, 38); b.fillRect(x + 25, y, 21, 38); b.globalAlpha = 1; }
+    }
+  }
+  const t = c => { const q = new THREE.CanvasTexture(c); q.wrapS = q.wrapT = THREE.RepeatWrapping; q.anisotropy = 2; return q; };
+  return (facadeT = [t(A), t(B)]);
+}
+function wallBox(w, h, d, su, sv, ou, ov, top){   // 壁の模様を実寸で貼った箱（上面は1点の色だけを使う）
+  const g = new THREE.BoxGeometry(w, h, d), p = g.attributes.position, n = g.attributes.normal, u = g.attributes.uv;
+  for (let i = 0; i < p.count; i++){
+    if (Math.abs(n.getY(i)) > 0.5 && top) u.setXY(i, top[0], top[1]);
+    else if (Math.abs(n.getY(i)) > 0.5) u.setXY(i, p.getX(i) * su, p.getZ(i) * su);
+    else { const e = Math.abs(n.getX(i)) > 0.5; u.setXY(i, Math.round((e ? d : w) * su * 8) / 8 * ((e ? p.getZ(i) / d : p.getX(i) / w) + 0.5) + ou, (p.getY(i) + h / 2) * sv + ov); }
+  }
+  return g;
+}
+/* ---- 雲：コースごとに空へなじむ色で浮かべる ---- */
+const clouds = [];
+function cloudTint(dark){
+  const c = new THREE.Color(skinOn.cCloud || 0xfff2ea).multiplyScalar(0.35 + 0.65 * dark);
+  for (const s of clouds){ s.material.color.copy(c); s.material.opacity = skinOn.cloudA != null ? skinOn.cloudA : 0.92; }
+}
+/* 外側の地形：コースの道筋からの距離で決める。遊ぶ範囲の外だけを盛り上げる */
+function skinPathD(x, z){
+  const p = COURSES[courseIdx].drone || [[0, 0], [CUP.x, CUP.z]]; let d = 1e9;
+  for (let i = 0; i < p.length - 1; i++) d = Math.min(d, distSeg(x, z, p[i][0], p[i][1], p[i + 1][0], p[i + 1][1]));
+  return d;
+}
+const hills = (d0, d1, h, crag, side) => (x, z) => {
+  const k = smooth01(d0, d1, skinPathD(x, z)) * (side ? side(x, z) : 1); if (!k) return 0;
+  let y = h * (0.25 + 1.1 * skinN(x * 0.013 + 9, z * 0.013 + 4) + 0.3 * (skinN(x * 0.05, z * 0.05) - 0.5));
+  if (crag){ const r = 1 - Math.abs(skinN(x * 0.02 + 70, z * 0.02) * 2 - 1), q = 1 - Math.abs(skinN(x * 0.055 + 20, z * 0.055) * 2 - 1); y += crag * (r * r * 0.75 + q * q * 0.3); }
+  return y * k;
+};
+const stepOpen = [x => { const a = Math.abs(x); return a < 34 ? 1.35 : a < 75 ? 2.4 : 5.5; }, z => z > 40 ? 6 : z > -(HOLE_LEN + 45) ? 1.5 : 6];
+function stripes(list, color){   // 路面の線
+  const P = [], I = [];
+  for (const [x, z, w, l] of list){ const n = P.length / 3; P.push(x - w / 2, 0.035, z - l / 2, x + w / 2, 0.035, z - l / 2, x + w / 2, 0.035, z + l / 2, x - w / 2, 0.035, z + l / 2); I.push(n, n + 2, n + 1, n, n + 3, n + 2); }
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(P, 3)); g.setIndex(I); g.computeVertexNormals();
+  courseGroup.add(new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color, polygonOffset:true, polygonOffsetFactor:-3, polygonOffsetUnits:-3 })));
+}
+const SKINS = [];
+/* 水面・遠景の木立・小石・足元の影など、全コース共通の仕上げ */
+function skinDress(){
+  const K = skinOn;
+  if (K.waterD){ skinWater({ x0:-450, x1:450, z0:-900, z1:-22 }, -0.1, 0.5); }
+  for (const w of K.pools || []) skinWater(w, (w.x1 - w.x0 > 120 ? curH(200, -100) : 0) - 0.16, K.foam);
+  if (K.crowd) skinCrowd(...K.crowd);
+  if (K.pebbles) skinPebbles(K.pebbles, R => { const a = K.pebX || [16, 62]; return [(K.pebX || R() < 0.5 ? 1 : -1) * (a[0] + R() * (a[1] - a[0])), 24 - R() * (HOLE_LEN + 50), 0.2]; });
+  if (K.under) { const R = rng(88), L = []; for (let i = 0; i < 260; i++){ const x = (R() < 0.5 ? -1 : 1) * (15 + R() * 40), z = 14 - R() * (HOLE_LEN + 30); if (greenS(x, z) > 1.7) L.push([x, z, 0.6 + R() * 0.7]); } skinReeds(L, 0x1f4420, 0x6f9c48); }
+  if (K.pyramid) for (const [x, z, h] of [[-150, -400, 74], [-205, -330, 46], [120, -505, 58]]){
+    const g = new THREE.ConeGeometry(h * 0.92, h, 4, 1), u = g.attributes.uv; for (let i = 0; i < u.count; i++) u.setXY(i, u.getX(i) * h * 0.55, u.getY(i) * h * 0.15);
+    const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ map:skinTex("skin_sandstone"), color:0xb89c74, flatShading:true })); m.position.set(x, h / 2 - 3, z); m.rotation.y = Math.PI / 4; courseGroup.add(m);
+  }
+  skinGroundShade();
+}
+/* ============ コースごとの設定表 ============
+   fw：フェアウェイ、rough：それ以外の地面、side：急な面、alt：別の地面（砂や石畳）。outer：外側の地形 */
+const base = (o, K) => Object.assign({ side:"skin_strata", cSide:[0x8f7f68, 0xa8987c, 0xbfb49a], cWater:[0x1f6470, 0xb5dbe6], greenTint:0xb9b08c, stepX:stepOpen[0], stepZ:stepOpen[1], tree:"broad" }, o, K);
+SKINS[0] = base({ fw:"skin_grass", rough:"skin_meadow", cFw:0x9aa07c, cRough:0x66735a, tuft:0, alt:"skin_sand", altSurf:["sand"], cAlt:0xa89a80 },
+  { pools:[LAKE], foam:0.35, outer:hills(72, 170, 20, 0), crowd:["broad", 170, 84, 230, 1.35], haze:0x9cc4c4 });
+const CITY = { fw:"skin_asphalt", rough:"skin_slab", fwSurf:["asphalt"], tuft:0, bump:0, edge:0.06, mott:0.55, sRo:0.16, sFw:0.16, side:"skin_strata", wall:"city" };
+SKINS[1] = base(CITY, { cFw:0x5c5e66, cRough:0x8f8d8c, cCloud:0xffe3cc, hemiG:0x8f8680, haze:0xb79aa8, cFw:0x8a8a90, cRough:0xa09a96 });
+SKINS[2] = base({ fw:"skin_dirt", rough:"skin_dirt", cFw:0xa89480, cRough:0x77685a, tuft:0, alt:"skin_grass" },
+  { tree:"fir", cTree:0xe6f0d8, moss:0.75, outer:hills(72, 170, 26, 0), crowd:["fir", 260, 78, 230, 1.5], pebbles:240, cAlt:0x5e6b4c, haze:0x4f716a });
+SKINS[3] = base({ fw:"skin_grass", rough:"skin_meadow", cFw:0x9aa07c, cRough:0x6a7458, tuft:0, alt:"skin_sand", altSurf:["sand"], cAlt:0xb0a288 },
+  { side:"skin_strata", cSide:[0x9c8a72, 0xb8a88c, 0xd2c8b0], cliff:{ step:3.6, jut:4.6 }, pools:[{ x0:58, x1:460, z0:-1000, z1:620 }], dig:2.5, shore:9, foam:1, cWater:[0x176a80, 0xaed8e8],
+    stepX:x => x < -75 ? 5.5 : x < -34 ? 2.4 : x < 10 ? 1.35 : x < 27 ? 0.55 : x < 70 ? 1.6 : 6, outer:hills(72, 170, 20, 0, x => 1 - smooth01(-30, 0, x)), crowd:["broad", 130, 84, 230, 1.35], pebbles:260, pebX:[15, 30], haze:0x86a4cc, hemiG:0x7c8470 });
+SKINS[4] = base({ fw:"skin_grass", rough:"skin_meadow", cFw:0x9aa07c, cRough:0x6a7458, tuft:0 },
+  { cSide:[0xc0b09a, 0xdccdb2, 0xf4e8d0], cliff:{ step:5.2, jut:4.5 }, dig:5, shore:5, cWater:[0x14606c, 0xb5dbe6], stepX:x => Math.abs(x) < 60 ? 1.1 : 5, stepZ:z => z > 40 ? 5 : z > -8 ? 1.3 : z > -32 ? 0.5 : z > -95 ? 1.1 : 6,
+    waterD:(x, z) => { const d = Math.min(Math.hypot(x - CUP.x, z - CUP.z) - 15, -25 - z); return d + (d < 6 ? (skinN(x * 0.4, z * 0.4) - 0.5) * 0.8 : 0); },
+    outer:hills(150, 240, 26, 26, (x, z) => 1 - smooth01(-60, 0, z) * 0.6), crowd:["fir", 160, 160, 330, 1.7], haze:0x8fb4b8, greenTint:0x98907a, hemiG:0x9a9a84 });
+SKINS[5] = base({ fw:"skin_grass", rough:"skin_dirt", cFw:0xa39a70, cRough:0xa3907c, tuft:0.7 },
+  { side:"skin_cliff", cSide:[0x9a8c7c, 0xaea08e, 0xc6bcaa], tree:"fir", cTree:0xf0f0d0, outer:hills(76, 180, 30, 16), crowd:["fir", 90, 90, 230, 1.1], pebbles:420, haze:0x9a9cae, hemiG:0x70705c });
+SKINS[6] = base({ fw:"skin_sand", rough:"skin_sand", cFw:0xb8aa92, cRough:0xb8aa92, tuft:0 },
+  { cSide:[0xcdb68c, 0xd6c29a, 0xe0d0ac], tree:"palm", pools:[{ x0:28, x1:460, z0:-900, z1:620 }], dig:2.5, shore:10, foam:1, cWater:[0x14788a, 0xb4e0ea],
+    outer:hills(66, 150, 15, 0, x => 1 - smooth01(-30, 0, x)), crowd:["palm", 90, 80, 210, 1.2], pebbles:120, haze:0x86a4cc, hemiG:0x9a8a68 });
+SKINS[7] = base({ fw:"skin_grass", rough:"skin_rocky", cFw:0x99977a, cRough:0x9a9088, tuft:0.55 },
+  { side:"skin_cliff", cSide:[0x8c8680, 0xa09a92, 0xb8b2aa], tree:"fir", cTree:0xe4ecd8, outer:hills(66, 190, 14, 62), crowd:["fir", 120, 80, 180, 1.2], pebbles:420, haze:0x9488b4, hemiG:0x6c6c64 });
+SKINS[8] = base(CITY, { cFw:0x5a6480, cRough:0x4d5670, cCloud:0x39466c, cloudA:0.55, night:1, greenTint:0x9aa6b4, hemiG:0x384058, cFw:0x8a90a8, cRough:0x6a7288 });
+SKINS[9] = base({ fw:"skin_stonefloor_dark", rough:"skin_dirt", fwSurf:["stone"], cFw:0xd8d0c4, cRough:0x9a8e80, tuft:0, moss:0.45, alt:"skin_grass", edge:0.5, sFw:0.13 },
+  { side:"skin_cliff", cSide:[0x8a7c6c, 0x9c8e7c, 0xb4a690], outer:hills(72, 180, 14, 26), pebbles:380, cCloud:0xf4dcc4, crowd:["dead", 40, 80, 200, 1.2], cAlt:0x6a7050, hemiG:0x6c6456, haze:0xb09a88 });
+SKINS[10] = base({ fw:"skin_grass", rough:"skin_forest", cFw:0x7f8c68, cRough:0x7c8468, tuft:0.5 },
+  { tree:"jungle", cTree:0xc8dcc0, outer:hills(66, 160, 26, 0), crowd:["jungle", 320, 66, 210, 1.7], under:1, mix:["palm", 0.28], haze:0x86aca0 });
+SKINS[11] = base({ fw:"skin_snow", rough:"skin_snow", cFw:0x9aa2ac, cRough:0x9aa2ac, tuft:0, mott:0.55 },
+  { side:"skin_cliff", cSide:[0x78808c, 0x8c96a4, 0xb0bac6], tree:"fir", snowy:1, outer:hills(70, 190, 14, 58), crowd:["fir", 170, 80, 220, 1.4], greenTint:0xa8b4a8, cCloud:0xf4f2fa, hemiG:0x9aa8ba });
+SKINS[12] = base({ fw:"skin_sand", rough:"skin_sand", cFw:0xb09a80, cRough:0xb09a80, tuft:0 },
+  { side:"skin_strata", cSide:[0xc4986c, 0xccaa7c, 0xd8bc90], tree:"palm", pools:[{ x0:29, x1:75, z0:-245, z1:-185 }], foam:0.3, cWater:[0x137480, 0xbfe2e4], outer:hills(80, 190, 26, 10), pebbles:160, pyramid:1, cCloud:0xfff0d8, haze:0xc8b494, hemiG:0x9a7c50 });
+SKINS[14] = base({ fw:"skin_grass", rough:"skin_forest", cFw:0x8a9478, cRough:0x858a70, tuft:0.4 },
+  { cTree:0xe4ecd0, outer:hills(66, 160, 9, 0), crowd:["bamboo", 300, 70, 170, 1.35], cloudA:0.5, hemiG:0x66745a });
+SKINS[15] = base({ fw:"skin_rocky", rough:"skin_lavarock", cFw:0xbcaaa0, cRough:0xe0c8c0, tuft:0, glow:1.25, edge:0.9 },
+  { side:"skin_cliff", cSide:[0x5c4a48, 0x705854, 0x8a6c62], tree:"dead", pools:[{ x0:9, x1:31, z0:-161, z1:-139 }, { x0:-33, x1:-11, z0:-273, z1:-251 }], lava:1, outer:hills(64, 180, 10, 58), pebbles:420, crowd:["dead", 40, 74, 150, 1.2], cCloud:0x8a5a52, cloudA:0.8, greenTint:0xc0b494, hemiG:0x8a4a38, haze:0x7a4238 });
+SKINS[16] = base({ fw:"skin_grass", rough:"skin_marsh", cFw:0x848a64, cRough:0x9aa084, tuft:0.45 },
+  { pools:[{ x0:15, x1:37, z0:-133, z1:-107 }, { x0:-40, x1:-16, z0:-219, z1:-191 }], cWater:[0x2c4a44, 0x7c948c], cTree:0xc8ccA0, outer:hills(76, 180, 18, 0), crowd:["broad", 130, 84, 230, 1.2], hemiG:0x58644c });
+SKINS[17] = base({ fw:"skin_dusk", rough:"skin_dusk", cFw:0xf4dcd8, cRough:0xa898a8, tuft:0, alt:"skin_cobble", altSurf:["stone"], cAlt:0xa09494 },
+  { wall:"brick", cTree:0xf0ccd8, outer:hills(74, 180, 24, 10), crowd:["broad", 150, 84, 230, 1.35], pebbles:200, cCloud:0xc49ab4, cloudA:0.8, greenTint:0xb0a49c, hemiG:0x685070, haze:0x5a5480 });
+SKINS[13] = {
+  fw:"skin_grass", rough:"skin_dirt", side:"skin_strata", cFw:0x93947a, cRough:0xb49a86,
+  cSide:[0xa8553a, 0xc08a5c, 0xcdb48f], tree:"broad", cTree:0xd8c890, cWater:[0x1d5a5e, 0xa9cfd6], greenTint:0xb9a47c,
+  cliff:{ step:6.4, jut:8.5 }, pools:[{ x0:-16.6, x1:16.4, z0:-107, z1:-93 }], fall:{ z:-100, foot:-15.4, y:-0.12 },
+  stepX: x => { const a = Math.abs(x); return a < 15 ? 1.0 : a < 35 ? 0.5 : a < 60 ? 1.6 : 5; },
+  stepZ: z => z < -330 ? 5 : z < -225 ? 2 : z < 25 ? 0.85 : z < 60 ? 2.5 : 8,
+  outer: (x, z) => {
+    const a = Math.abs(x), u = smooth01(42, 62, a) * (skinN(x * 0.05, z * 0.05) - 0.35) * 4;
+    const r = smooth01(105, 135, a) * smooth01(0.5, 0.62, skinN(x * 0.017 + 3, z * 0.017 + 8));
+    // 崖の上端：岩の頭がでこぼこに並ぶ
+    const al = z * 0.055 + (x > 0 ? 70 : 0), rim = smooth01(27, 33, a) * (1 - smooth01(37, 48, a)) * smooth01(0.42, 0.78, skinN(al, 21.5) * 0.75 + skinN(al * 3.1, 4.5) * 0.25) * 8 * smooth01(5, 12, Math.abs(z + 100) + (x > 0 ? 20 : 0));
+    return u + rim + r * (20 + 14 * skinN(x * 0.01, z * 0.01 + 40) + (skinN(x * 0.2, z * 0.2) - 0.5) * 4);
+  }
+};
+/* ============ コース構築 ============ */
 /* グリーンの境界半径（極座標メッシュ用）。楕円と二つ円は方向で変わる */
 function greenRadiusAt(theta){
   const c = Math.cos(theta), s = Math.sin(theta);
@@ -809,11 +1297,17 @@ let greenTexObj = null;
 /* グリーン専用メッシュ：形に沿った極座標グリッド＋起伏＋高解像度の芝テクスチャ（エプロン分 1.38 倍まで） */
 function buildGreenMesh(){
   const RINGS = 16, SEC = 56, EXT = 1.38;
+  const extAt = th => {   // 新しい地面のコースでは、縁が崖へ這い上がる手前で止める（1.02 より内側は変えない）
+    let e = EXT; if (!skinOn) return e;
+    const r = greenRadiusAt(th), c = Math.cos(th), s = Math.sin(th), h0 = curH(CUP.x, CUP.z);
+    while (e > 1.04 && curH(CUP.x + c * r * e, CUP.z + s * r * e) > h0 + 0.12) e -= 0.03;
+    return e;
+  };
   const verts = [CUP.x, 0, CUP.z], uvs = [0, 0], idx = [];
   for (let k = 1; k <= RINGS; k++){
     const f = k / RINGS;
     for (let j = 0; j < SEC; j++){
-      const th = j / SEC * Math.PI * 2, r = greenRadiusAt(th) * EXT * f;
+      const th = j / SEC * Math.PI * 2, r = greenRadiusAt(th) * extAt(th) * f;
       verts.push(CUP.x + Math.cos(th) * r, 0, CUP.z + Math.sin(th) * r);
       uvs.push(Math.cos(th) * r / 5.6, Math.sin(th) * r / 5.6);
     }
@@ -835,12 +1329,12 @@ function buildGreenMesh(){
   geo.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(uvs), 2));
   geo.setIndex(idx);
   geo.computeVertexNormals();
-  const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const mat = new THREE.MeshLambertMaterial({ color: skinOn.greenTint });
   if (greenTexObj) mat.map = greenTexObj;
   const m = new THREE.Mesh(geo, mat);
   courseGroup.add(m);
   if (!greenTexObj){
-    new THREE.TextureLoader().load("tex/gtex_green.png?v=390", (tex) => {
+    new THREE.TextureLoader().load("tex/gtex_green.png?v=400", (tex) => {
       tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
       tex.magFilter = THREE.NearestFilter;
       greenTexObj = tex; mat.map = tex; mat.needsUpdate = true;
@@ -859,46 +1353,19 @@ function buildGreenCup(){
   const flag = new THREE.Mesh(new THREE.PlaneGeometry(0.68, 0.334),
     new THREE.MeshBasicMaterial({ color:0xe53935, side:THREE.DoubleSide, transparent:true }));
   flag.position.set(CUP.x + 0.34, gy + 1.23, CUP.z); courseGroup.add(flag);
-  new THREE.TextureLoader().load("flag.png?v=390", (tex) => {
+  new THREE.TextureLoader().load("flag.png?v=400", (tex) => {
     flag.material.map = tex; flag.material.color.set(0xffffff);
     flag.material.needsUpdate = true;
   }, undefined, () => { /* 読み込み失敗：赤旗を維持 */ });
 }
-function flatPlane(w, l, mat, x, y, z){
-  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, l), mat);
-  m.rotation.x = -Math.PI/2; m.position.set(x, y, z); courseGroup.add(m);
-  // 水面には波紋テクスチャを流してエフェクトをかける（2026-11-23 ユーザー指示）
-  if (mat.isMeshPhongMaterial && mat.transparent && (mat.color.getHex() === 0x2f8fd0 || mat.color.getHex() === 0x39686e)){
-    const tex = getWaterTex().clone();
-    tex.needsUpdate = true;
-    tex.repeat.set(Math.max(1, Math.round(w / 16)), Math.max(1, Math.round(l / 16)));
-    mat.map = tex; mat.needsUpdate = true;
-    waterFx.push({ tex, ph: Math.random() * 10 });
-  }
-  return m;
-}
 // 3Dオブジェクト：木・岩・建物（コースの両サイドや障害物）
-function tree(x, z, s){
-  const g = new THREE.Group();
-  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.35*s, 0.5*s, 2.6*s, 6),
-    new THREE.MeshLambertMaterial({ color:0x7a5230 }));
-  trunk.position.y = 1.3*s; g.add(trunk);
-  const greens = [0x2e7d32, 0x388e3c, 0x43a047];
-  for (let i=0;i<3;i++){
-    const c = new THREE.Mesh(new THREE.ConeGeometry((2.3-i*0.5)*s, 3.4*s, 7),
-      new THREE.MeshLambertMaterial({ color:greens[i%3] }));
-    c.position.y = (2.6 + i*1.5)*s; g.add(c);
-  }
-  g.position.set(x, groundH(x, z), z); g.rotation.y = rand()*Math.PI; courseGroup.add(g);
-  regOccluder(g);
+function tree(x, z, s, kind){
+  putTree(kind || skinOn.tree, x, z, s, rand() * Math.PI);
   colliders.push({ x, z, r: 1.5 * s, gr: 0.55 * s, h: 8.5 * s });   // 木：飛行中は樹冠、転がり中は幹に当たる
 }
 function rock(x, z, s){
-  const r = new THREE.Mesh(new THREE.DodecahedronGeometry(1.4*s, 0),
-    new THREE.MeshLambertMaterial({ color:0x8d99a4 }));
-  r.position.set(x, groundH(x, z) + 0.7*s, z); r.rotation.set(rand()*3, rand()*3, rand()*3);
-  r.scale.y = 0.7; courseGroup.add(r);
-  regOccluder(r);
+  rand(); rand(); rand();   // 乱数の消費を従来とそろえ、ほかの小物の配置を変えない
+  regOccluder(skinRock(x, z, s));
   colliders.push({ x, z, r: 1.35 * s, gr: 1.35 * s, h: 1.7 * s });
 }
 /* 動く車（タクシー／トラック）。モデルは前方 -z で作り、軸と進行方向で回す */
@@ -927,22 +1394,25 @@ function car(axis, lane, start, dirSign, speed, kind){
   return g;
 }
 function building(x, z, w, d, h, color){
-  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshLambertMaterial({ color }));
-  m.position.set(x, groundH(x, z) + h / 2, z);
-  courseGroup.add(m);
-  regOccluder(m);
+  const R = rng(Math.floor(Math.abs(x * 31 + z * 17)) + 5), brick = skinOn.wall === "brick", [fa, fe] = brick ? [skinTex("skin_brick"), null] : facadeTex();
+  const mat = new THREE.MeshLambertMaterial({ map:fa, color:new THREE.Color(color).multiplyScalar(brick ? 2.4 : skinOn.night ? 0.62 : 0.78) });
+  if (skinOn.night){ mat.emissiveMap = fe; mat.emissive.set(0xffffff); mat.emissiveIntensity = 0.95; }
+  const su = brick ? 0.28 : 1 / 26, sv = brick ? 0.28 : 1 / 27, g = new THREE.Group(), add = (bw, bh, bd, bx, by, bz, top) => { const m = new THREE.Mesh(wallBox(bw, bh, bd, su, sv, brick ? 0 : Math.floor(R() * 8) / 8, brick ? 0 : Math.floor(R() * 8) / 8, top), mat); m.position.set(bx, by, bz); g.add(m); };
+  if (brick){   // 崩れかけた城壁：上に凹凸の矢狭間、ところどころ欠ける
+    add(w, h + 0.6, d, 0, h / 2 - 0.3, 0);
+    const L = Math.max(w, d), al = w > d; for (let p = -L / 2 + 0.8; p < L / 2 - 0.4; p += 2.2) if (R() < 0.78){ const mh = 0.6 + R() * 0.7; add(al ? 1.2 : d + 0.3, mh, al ? d + 0.3 : 1.2, al ? p : 0, h + mh / 2, al ? 0 : p); }
+  } else {
+    const wallUv = [0.004, 0.996];
+    add(w, h, d, 0, h / 2, 0, wallUv); add(w + 0.5, 0.7, d + 0.5, 0, h + 0.1, 0, wallUv);
+    add(w * (0.3 + R() * 0.2), 2.6, d * (0.3 + R() * 0.2), (R() - 0.5) * w * 0.4, h + 1.7, (R() - 0.5) * d * 0.4, wallUv);   // 屋上の塔屋
+  }
+  g.position.set(x, groundH(x, z), z); courseGroup.add(g); regOccluder(g);
   colliders.push({ x, z, hw: w / 2, hd: d / 2, h });
-  return m;
+  return g;
 }
 /* ---- 装飾：コース1「草原」 ---- */
 function decorateGrass(){
   // 湖（右側）と砂浜
-  flatPlane(LAKE.x1-LAKE.x0, LAKE.z1-LAKE.z0,
-    new THREE.MeshPhongMaterial({ color:0x2f8fd0, transparent:true, opacity:0.82, shininess:120 }),
-    (LAKE.x0+LAKE.x1)/2, 0.04, (LAKE.z0+LAKE.z1)/2);
-  flatPlane(LAKE.x1-LAKE.x0+8, LAKE.z1-LAKE.z0+8,
-    new THREE.MeshLambertMaterial({ color:0xe4d193 }),
-    (LAKE.x0+LAKE.x1)/2, 0.01, (LAKE.z0+LAKE.z1)/2);
   for (let z=-8; z>=-372; z-=11+rand()*9){
     for (const side of [-1, 1]){
       const x = side * (33 + rand()*26);
@@ -991,6 +1461,10 @@ function decorateCity(){
       }
     }
   }
+  const ln = []; for (let z = 28; z > -(HOLE_LEN - 22); z -= 8) ln.push([0, z, 0.22, 3.6]);
+  for (const x of [-8.3, 8.3]) ln.push([x, (30 - HOLE_LEN + 18) / 2, 0.16, HOLE_LEN + 12]);
+  for (let x = -7; x <= 7; x += 1.4) ln.push([x, -(HOLE_LEN - 26), 0.7, 4]);   // 横断歩道
+  stripes(ln, 0xc8c8c4);
   // グリーン周りは小さな公園
   for (let i = 0; i < 6; i++){
     const a = R() * Math.PI * 2, r = GREEN_R + 5 + R() * 8;
@@ -1019,9 +1493,6 @@ function decorateForest(){
 }
 /* ---- 装飾：コース4「海岸線」 ---- */
 function decorateCoast(){
-  const zc = -(HOLE_LEN / 2) + 10, zl = HOLE_LEN + 220;
-  flatPlane(140, zl, new THREE.MeshLambertMaterial({ color:0xe4d193 }), 88, -9.97, zc);   // 砂浜（広げた分、左へ拡張）
-  flatPlane(210, zl, new THREE.MeshPhongMaterial({ color:0x2f8fd0, transparent:true, opacity:0.82, shininess:120 }), 163, -9.86, zc);   // 海
   const R = rng(2024);
   for (let z = 0; z >= -(HOLE_LEN + 16); z -= 13 + R() * 10){
     if (R() < 0.8) tree(-(30 + R() * 26), z, 0.9 + R() * 0.7);          // 左側の木立
@@ -1031,7 +1502,6 @@ function decorateCoast(){
 }
 /* ---- 装飾：コース5「打ち降ろし」 ---- */
 function decorateDrop(){
-  flatPlane(320, 300, new THREE.MeshPhongMaterial({ color:0x2f8fd0, transparent:true, opacity:0.84, shininess:120 }), 0, 0.12, -60);   // 池
   const R = rng(555);
   for (let i = 0; i < 7; i++) tree(-42 + R() * 84, 8 + R() * 20, 1.0 + R() * 0.7);        // 台地の木（ティー後方）
   for (let i = 0; i < 5; i++) rock(-30 + R() * 60, -13 - R() * 3, 0.6 + R() * 0.6);        // 崖っぷちの岩
@@ -1050,8 +1520,6 @@ function decoratePlateau(){
 }
 /* ---- 装飾：コース7「砂浜」 ---- */
 function decorateBeach(){
-  const zc = -(HOLE_LEN / 2) + 10, zl = HOLE_LEN + 220;
-  flatPlane(250, zl, new THREE.MeshPhongMaterial({ color:0x2f8fd0, transparent:true, opacity:0.82, shininess:120 }), 153, 0.03, zc);   // 海
   const R = rng(707);
   for (let z = -4; z >= -(HOLE_LEN + 14); z -= 15 + R() * 12){
     if (R() < 0.5) tree(-(32 + R() * 16), z, 0.8 + R() * 0.5);                  // 砂丘側の木
@@ -1127,6 +1595,9 @@ function decorateNight(){
   for (let z = -12; z >= -176; z -= 41){ streetlight(li++ % 2 ? -11 : 11, z); }
   li = 0;
   for (let x = -44; x >= -168; x -= 41){ streetlight(x, li++ % 2 ? -201 : -179); }
+  const ln = []; for (let z = 28; z > -176; z -= 8) ln.push([0, z, 0.22, 3.6]);
+  for (let x = -14; x > -182; x -= 8) ln.push([x, -190, 3.6, 0.22]);
+  stripes(ln, 0x9aa2b8);
   // 往来する車（当たると跳ね返る）
   car("z", -6, -40, -1, 11, "taxi");
   car("z", 6, -150, 1, 8, "truck");
@@ -1136,22 +1607,26 @@ function decorateNight(){
 }
 /* ---- 装飾：コース10「機械遺跡」 ---- */
 function decorateRuins(){
-  const stoneM = new THREE.MeshLambertMaterial({ color:0x9a958c });
-  const darkM = new THREE.MeshLambertMaterial({ color:0x5d594f });
+  const stoneM = new THREE.MeshLambertMaterial({ map:skinTex("skin_slab"), color:0xa89c8c });
+  const darkM = new THREE.MeshLambertMaterial({ map:skinTex("skin_cliff"), color:0x9c7a58 });
+  const uvx = (g, a, b) => { const u = g.attributes.uv; for (let i = 0; i < u.count; i++) u.setXY(i, u.getX(i) * a, u.getY(i) * b); return g; };
   function pillar(x, z, hgt, broken){
-    const p = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 1.3, hgt, 8), stoneM);
+    const p = new THREE.Mesh(uvx(new THREE.CylinderGeometry(1.05, 1.25, hgt, 16), 3, hgt / 3), stoneM.clone());
     p.position.set(x, groundH(x, z) + hgt / 2, z);
     courseGroup.add(p); regOccluder(p);
     if (!broken){
-      const cap = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.7, 3.4), darkM);
+      const cap = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.7, 3.4), stoneM.clone());
       cap.position.set(x, groundH(x, z) + hgt + 0.35, z);
       courseGroup.add(cap); regOccluder(cap);
     }
     colliders.push({ x, z, r:1.5, gr:1.4, h:hgt });
   }
   function gear(x, z, r){
-    const g = new THREE.Mesh(new THREE.CylinderGeometry(r, r, 0.9, 12), darkM);
-    g.rotation.x = Math.PI / 2; g.rotation.z = 0.4;
+    const sh = new THREE.Shape(), T = 12;   // 歯のある歯車
+    for (let i = 0; i < T * 4; i++){ const a = (i + 0.5) / (T * 4) * Math.PI * 2, q = (i % 4) < 2 ? r : r * 0.84; i ? sh.lineTo(Math.cos(a) * q, Math.sin(a) * q) : sh.moveTo(Math.cos(a) * q, Math.sin(a) * q); }
+    for (let k = 0; k < 6; k++){ const h = new THREE.Path(), a = k / 6 * Math.PI * 2; h.absarc(Math.cos(a) * r * 0.5, Math.sin(a) * r * 0.5, r * 0.17, 0, Math.PI * 2, true); sh.holes.push(h); }
+    const eg = new THREE.ExtrudeGeometry(sh, { depth:0.7, bevelEnabled:true, bevelSize:0.08, bevelThickness:0.1, bevelSegments:1, curveSegments:8 }); eg.translate(0, 0, -0.35);
+    const g = new THREE.Mesh(uvx(eg, 0.3, 0.3), darkM.clone()); g.rotation.z = 0.4; g.rotation.y = 0.35;
     g.position.set(x, groundH(x, z) + r * 0.75, z);
     courseGroup.add(g); regOccluder(g);
     colliders.push({ x, z, r:r * 0.95, gr:r * 0.95, h:r * 1.5 });
@@ -1179,24 +1654,11 @@ function decorateJungle(){
 }
 /* 竹の株（細い幹の束＋笹の天蓋）。当たり判定は株の円で1つ */
 function bamboo(x, z, s){
-  const g = new THREE.Group();
-  const stemM = new THREE.MeshLambertMaterial({ color:0x5d8a3c });
-  const leafM = new THREE.MeshLambertMaterial({ color:0x3f7031 });
-  const R = rng(Math.floor(x * 13 + z * 7) + 5000);
-  for (let i = 0; i < 4; i++){
-    const sx = (R() - 0.5) * 1.1, sz = (R() - 0.5) * 1.1, sh = (7 + R() * 2.5) * s;
-    const st = new THREE.Mesh(new THREE.CylinderGeometry(0.09 * s, 0.13 * s, sh, 5), stemM);
-    st.position.set(sx, sh / 2, sz); g.add(st);
-    const lf = new THREE.Mesh(new THREE.ConeGeometry(1.15 * s, 2.4 * s, 6), leafM);
-    lf.position.set(sx, sh + 0.8 * s, sz); g.add(lf);
-  }
-  g.position.set(x, groundH(x, z), z);
-  courseGroup.add(g); regOccluder(g);
+  putTree("bamboo", x, z, s, 0);
   colliders.push({ x, z, r:1.0 * s, gr:0.8 * s, h:9 * s });
 }
 /* ---- 装飾：コース13「灼砂の砂漠」 ---- */
 function decorateDesert(){
-  flatPlane(46, 60, new THREE.MeshPhongMaterial({ color:0x2f8fd0, transparent:true, opacity:0.85, shininess:120 }), 52, 0.05, -215);   // オアシス
   const R = rng(1313);
   for (let i = 0; i < 5; i++) tree(34 + R() * 8, -196 - R() * 38, 0.9 + R() * 0.4);        // オアシスの木陰
   for (let z = -12; z >= -(HOLE_LEN + 10); z -= 18 + R() * 16){
@@ -1208,7 +1670,8 @@ function decorateDesert(){
 }
 /* ---- 装飾：コース14「大渓谷」 ---- */
 function decorateCanyon(){
-  flatPlane(30, 13, new THREE.MeshPhongMaterial({ color:0x2f8fd0, transparent:true, opacity:0.85, shininess:120 }), 0, 0.06, -100);   // 川
+  skinFall();   // 川へ落ちる滝
+  skinPebbles(420, R => { const s = R() < 0.5 ? -1 : 1; return [s * (13.5 + R() * R() * 9), 20 - R() * 250, 0.2]; });
   const R = rng(1414);
   for (let z = -8; z >= -(HOLE_LEN + 8); z -= 13 + R() * 10){
     for (const side of [-1, 1]){
@@ -1230,28 +1693,8 @@ function decorateBamboo(){
   }
   for (let i = 0; i < 7; i++) bamboo(-44 + R() * 88, CUP.z - 14 - R() * 10, 0.95 + R() * 0.3);
 }
-/* 葦の株（装飾のみ、当たり判定なし） */
-function reed(x, z, s){
-  const g = new THREE.Group();
-  const m = new THREE.MeshLambertMaterial({ color:0x6d7d3a });
-  const R = rng(Math.floor(x * 17 + z * 11) + 9000);
-  for (let i = 0; i < 6; i++){
-    const h = (1.3 + R() * 0.7) * s;
-    const st = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.045, h, 4), m);
-    st.position.set((R() - 0.5) * 1.4 * s, h / 2, (R() - 0.5) * 1.4 * s);
-    st.rotation.z = (R() - 0.5) * 0.16;
-    g.add(st);
-  }
-  g.position.set(x, groundH(x, z), z);
-  courseGroup.add(g);
-}
 /* ---- 装飾：コース16「紅蓮の火山」 ---- */
 function decorateVolcano(){
-  const lavaM = new THREE.MeshBasicMaterial({ color:0xff5a14 });
-  const p1 = new THREE.Mesh(new THREE.CircleGeometry(15, 20), lavaM);
-  p1.rotation.x = -Math.PI / 2; p1.position.set(20, groundH(20, -150) + 0.06, -150); courseGroup.add(p1);
-  const p2 = new THREE.Mesh(new THREE.CircleGeometry(15, 20), lavaM);
-  p2.rotation.x = -Math.PI / 2; p2.position.set(-22, groundH(-22, -262) + 0.06, -262); courseGroup.add(p2);
   const R = rng(1616);
   for (let z = -14; z >= -(HOLE_LEN + 12); z -= 15 + R() * 12){
     for (const side of [-1, 1]){
@@ -1263,15 +1706,16 @@ function decorateVolcano(){
 }
 /* ---- 装飾：コース17「湿原」 ---- */
 function decorateMarsh(){
-  flatPlane(22, 26, new THREE.MeshPhongMaterial({ color:0x39686e, transparent:true, opacity:0.9, shininess:80 }), 26, 0.05, -120);
-  flatPlane(24, 28, new THREE.MeshPhongMaterial({ color:0x39686e, transparent:true, opacity:0.9, shininess:80 }), -28, 0.05, -205);
   const R = rng(1717);
+  const list = [];
   for (let i = 0; i < 90; i++){
     const x = (R() - 0.5) * 190, z = -R() * (HOLE_LEN + 30) + 6;
     if (Math.abs(x) < 13 && z < 30) continue;
     if (Math.hypot(x - CUP.x, z - CUP.z) < 15) continue;
-    reed(x, z, 0.9 + R() * 0.5);
+    list.push([x, z, 0.9 + R() * 0.5]);
   }
+  for (const w of skinOn.pools) for (let i = 0, Q = rng(77 + w.x0); i < 26; i++){ const a = Q() * 6.28; list.push([(w.x0 + w.x1) / 2 + Math.cos(a) * (w.x1 - w.x0) * 0.56, (w.z0 + w.z1) / 2 + Math.sin(a) * (w.z1 - w.z0) * 0.56, 0.7 + Q() * 0.5]); }   // 池の縁
+  skinReeds(list, 0x4a5a2c, 0xb4a868);
   for (let z = -20; z >= -(HOLE_LEN + 6); z -= 34 + R() * 22){
     if (R() < 0.6) tree((R() < 0.5 ? -1 : 1) * (44 + R() * 40), z, 0.75 + R() * 0.4);
     if (R() < 0.4) rock((R() < 0.5 ? -1 : 1) * (24 + R() * 20), z - 9, 0.6 + R() * 0.6);
@@ -1387,13 +1831,12 @@ function buildCourse(i){
   curDef = def; setupMinimap(); drawMinimap();
   if (courseGroup){
     scene.remove(courseGroup);
-    courseGroup.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.material && o.material.dispose) o.material.dispose(); });
+    courseGroup.traverse(o => { if (o.geometry && !o.geometry.userData.keep) o.geometry.dispose(); if (o.material && o.material.dispose) o.material.dispose(); });
   }
   courseGroup = new THREE.Group();
   scene.add(courseGroup);
   colliders.length = 0;
   occluders.length = 0;
-  waterFx.length = 0;
   curH = def.h; curSurfFn = def.surf;
   curWaterFn = def.waterFn || ((x, z) => (def.waters || []).some(w => x > w.x0 && x < w.x1 && z < w.z1 && z > w.z0));
   scene.background.set(def.sky); scene.fog.color.set(def.sky);
@@ -1401,10 +1844,12 @@ function buildCourse(i){
   sun.color.set(def.sun); sun.intensity = def.sunI;
   hemi.intensity = def.hemi != null ? def.hemi : 0.95;
   movers = [];
-  buildGround(def);
+  skinOn = SKINS[i]; hemi.groundColor.set(skinOn.hemiG || 0x4a7c43);   // 地面からの照り返しの色
+  buildSkinGround();
   buildBackdrop(def);
   buildGreenCup();
   def.decorate();
+  skinDress();
   rollWeather();   // ホールごとに天候を抽選し、フォグ・空・雨・風へ反映する
   applyWeather();
   setBgmSong("radetzky");   // ホールの開始はラデツキー行進曲
@@ -1436,17 +1881,19 @@ function buildBackdrop(def){
   courseGroup.add(mesh);
   const key = def.bg;
   if (bgTexCache[key]){ mat.map = bgTexCache[key]; mat.opacity = 1; mat.needsUpdate = true; }
-  else new THREE.TextureLoader().load("bg/" + key + ".jpg?v=390", (tex) => {
-    tex.wrapS = THREE.RepeatWrapping; tex.repeat.set(5, 1);
+  else new THREE.TextureLoader().load("bg/" + key + ".jpg?v=400", (tex) => {
+    tex.wrapS = THREE.MirroredRepeatWrapping; tex.repeat.set(6, 1); tex.offset.x = 0.5;   // 左右反転でつなぎ、継ぎ目の縦線を出さない
     bgTexCache[key] = tex; mat.map = tex; mat.opacity = 1; mat.needsUpdate = true;
   });
 }
 // 雲（全コース共通）
-for (let i=0;i<7;i++){
-  const cl = new THREE.Mesh(new THREE.SphereGeometry(9+rand()*8, 10, 8),
-    new THREE.MeshBasicMaterial({ color:0xffffff, transparent:true, opacity:0.92 }));
-  cl.scale.y = 0.38; cl.position.set(-220+rand()*440, 78+rand()*30, -120-rand()*300); scene.add(cl);
+for (let i = 0; i < 7; i++){
+  const w = 9 + rand() * 8, t = pngTex("clouds").clone(); t.repeat.set(1, 1 / 3); t.offset.set(0, (i % 3) / 3);
+  const cl = new THREE.Sprite(new THREE.SpriteMaterial({ map:t, transparent:true, depthWrite:false, fog:false }));
+  cl.scale.set(w * 5.2 * (i % 2 ? -1 : 1), w * 2.6, 1); cl.position.set(-220 + rand() * 440, 88 + rand() * 30, -120 - rand() * 300); cl.renderOrder = -0.5;
+  cl.userData.v = 0.5 + (i % 3) * 0.25; clouds.push(cl); scene.add(cl);
 }
+
 /* ---- BGM：場面で3曲を切り替える（2026-12-05 マーチ採用） ----
    buildCourse が setBgmSong を呼ぶため、曲データと切替関数は buildCourse(0) より前に置く（TDZ 回避）。
    play     ：プレイ中の爽快ループ（C→G→Am→F、8分音符×32ステップ）
@@ -1538,29 +1985,29 @@ function setCharaTex(tex, h, cy){
    フォロー絵は 2026-11-23 に不使用が確定したため、読み込み自体をやめた（ファイルは残す）。 */
 const FINISH_H = 1.340, FINISH_Y = 0.689;   // 人物割合 1990/2184 → 同上
 // ゴルファー絵（golfer.png：英国紳士風 nono）が読めたら差し替える。失敗時は上の簡易スプライトのまま（フォールバック）。
-new THREE.TextureLoader().load("golfer.png?v=390", (tex) => {
+new THREE.TextureLoader().load("golfer.png?v=400", (tex) => {
   tex.magFilter = THREE.NearestFilter;   // ドット絵をくっきり表示
   texStand = tex;
   if (state === "aim" && !texAddress) setCharaTex(texStand);   // アドレス絵が既にあればそちらを優先（打つ前の構え）
 }, undefined, () => { /* 読み込み失敗：簡易スプライトを維持 */ });
 // スイング絵（6段階：アドレス／テークバック／トップ／ダウンスイング／インパクト／フィニッシュ）
-new THREE.TextureLoader().load("swing_address.png?v=390", (tex) => {
+new THREE.TextureLoader().load("swing_address.png?v=400", (tex) => {
   tex.magFilter = THREE.NearestFilter; texAddress = tex;
   if (state === "aim") setCharaTex(texAddress);   // 打つ前はアドレス絵で打つ方向を向く
 }, undefined, () => { /* 読み込み失敗：アドレスは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_takeback.png?v=390", (tex) => {
+new THREE.TextureLoader().load("swing_takeback.png?v=400", (tex) => {
   tex.magFilter = THREE.NearestFilter; texTakeback = tex;
 }, undefined, () => { /* 読み込み失敗：テークバックは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_back.png?v=390", (tex) => {
+new THREE.TextureLoader().load("swing_back.png?v=400", (tex) => {
   tex.magFilter = THREE.NearestFilter; texBack = tex;
 }, undefined, () => { /* 読み込み失敗：トップは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_down.png?v=390", (tex) => {
+new THREE.TextureLoader().load("swing_down.png?v=400", (tex) => {
   tex.magFilter = THREE.NearestFilter; texDown = tex;
 }, undefined, () => { /* 読み込み失敗：ダウンスイングは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_impact.png?v=390", (tex) => {
+new THREE.TextureLoader().load("swing_impact.png?v=400", (tex) => {
   tex.magFilter = THREE.NearestFilter; texImpact = tex;
 }, undefined, () => { /* 読み込み失敗：インパクトは立ち絵のまま */ });
-new THREE.TextureLoader().load("swing_finish.png?v=390", (tex) => {
+new THREE.TextureLoader().load("swing_finish.png?v=400", (tex) => {
   tex.magFilter = THREE.NearestFilter; texFinish = tex;
 }, undefined, () => { /* 読み込み失敗：フィニッシュは立ち絵のまま */ });
 const charShadow = blobShadow(0.6, 0.42);
@@ -2818,6 +3265,14 @@ function suggestClub(){
 
 /* ============ メインループ ============ */
 const clock = new THREE.Clock();
+/* 重い端末では、描く細かさ（画素の倍率）を段階的に下げて滑らかさを保つ */
+const aq = { t:0, n:0, sum:0, r:Math.min(window.devicePixelRatio, 2) };
+function autoQuality(now){
+  const d = now - aq.t; aq.t = now; if (d > 250 || d <= 0 || intro) { aq.n = aq.sum = 0; return; }   // 読み込みや画面切り替えの間は数えない
+  aq.sum += d; if (++aq.n < 90) return;
+  const ms = aq.sum / aq.n; aq.n = aq.sum = 0;
+  if (ms > 24 && aq.r > 1){ aq.r = Math.max(1, aq.r - 0.25); renderer.setPixelRatio(aq.r); }
+}
 function animate(){
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
@@ -3011,7 +3466,9 @@ function animate(){
   if ((frameNo++ & 7) === 0) drawMinimap();   // コースマップは少し間引いて更新
   updateOccluders();   // カメラとキャラの間に入った建物・木・岩をスケルトン表示に
   updateRain(dt);      // 雨粒の落下
-  for (const wf of waterFx){ wf.tex.offset.x = (now * 0.000011 + wf.ph) % 1; wf.tex.offset.y = (now * 0.000007 + wf.ph * 1.7) % 1; }   // 水面の波紋を流す
+  for (const c of clouds){ c.position.x += c.userData.v * dt; if (c.position.x > 260) c.position.x = -260; }   // 雲はゆっくり流れる
+  autoQuality(now);
+  skinU.uT.value = now / 1000; skinU.uBall.value.copy(ball.position);
   if ((frameNo % 12) === 0) renderWxPill();   // 天候ピルは約5Hzで更新（突風で数値がうねる）
   if (state === "aim" || state === "hold" || state === "swing"){ remainEl.textContent = Math.round(distToCup()); greenDistEl.textContent = Math.round(greenDist()); }
   renderer.render(scene, camera);
