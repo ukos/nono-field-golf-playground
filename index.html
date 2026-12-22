@@ -223,7 +223,7 @@
 /* ============ 版チェック（ブラウザキャッシュで古いページが残る問題への対策） ============
    サーバー上の version.txt とこのページの版が違えば、新しいURLで開き直して最新版を取りに行く。
    公開のたびに PAGE_VER と version.txt を一緒に上げること。 */
-const PAGE_VER = "0.40.0";
+const PAGE_VER = "0.41.0";
 (function(){
   try {
     fetch("version.txt", { cache: "no-store" }).then(r => r.text()).then(v => {
@@ -1368,23 +1368,77 @@ function rock(x, z, s){
   regOccluder(skinRock(x, z, s));
   colliders.push({ x, z, r: 1.35 * s, gr: 1.35 * s, h: 1.7 * s });
 }
-/* 動く車（タクシー／トラック）。モデルは前方 -z で作り、軸と進行方向で回す */
-function car(axis, lane, start, dirSign, speed, kind){
-  const g = new THREE.Group();
-  const taxi = kind === "taxi";
-  const body = new THREE.Mesh(new THREE.BoxGeometry(1.9, taxi ? 0.85 : 1.9, 4.6),
-    new THREE.MeshLambertMaterial({ color: taxi ? 0xf2b437 : 0xd8dde2 }));
-  body.position.y = taxi ? 0.85 : 1.35; g.add(body);
-  if (taxi){
-    const cab = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.7, 2.2), new THREE.MeshLambertMaterial({ color:0x33404d }));
-    cab.position.set(0, 1.6, -0.2); g.add(cab);
-    const sign = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.3, 0.45),
-      new THREE.MeshLambertMaterial({ color:0xfff2b0, emissive:0x77691f }));
-    sign.position.set(0, 2.1, -0.2); g.add(sign);
+/* 動く車（タクシー／トラック）。モデルは前方 -z で作り、軸と進行方向で回す。
+   大きさは当たり判定（幅2.0×長さ4.8）に合わせる。形は「車体」と「灯り」の2つにまとめて描く。 */
+const carGeoCache = {};
+function carGeo(kind){
+  if (carGeoCache[kind]) return carGeoCache[kind];
+  const mk = () => ({ P:[], N:[], C:[] }), body = mk(), lamp = mk();
+  const add = (o, geo, col, flip) => {   // 形を色つきで1つにまとめる
+    const g = geo.index ? geo.toNonIndexed() : geo, p = g.attributes.position, n = g.attributes.normal, c = new THREE.Color(col);
+    for (let i = 0; i < p.count; i += 3) for (const t of flip ? [0, 2, 1] : [0, 1, 2]){ const k = i + t; o.P.push(p.getX(k), p.getY(k), p.getZ(k)); o.N.push(n.getX(k), n.getY(k), n.getZ(k)); o.C.push(c.r, c.g, c.b); }
+  };
+  const side = (o, pts, w, col, bev) => {   // 横から見た輪郭 [z, y] を幅 w に押し出す
+    const sh = pts instanceof THREE.Shape ? pts : new THREE.Shape(pts.map(q => new THREE.Vector2(q[0], q[1]))), b = bev || 0;
+    const g = new THREE.ExtrudeGeometry(sh, { depth:w - b * 2, bevelEnabled:b > 0, bevelSize:b, bevelThickness:b, bevelOffset:-b, bevelSegments:2, curveSegments:10 });
+    const p = g.attributes.position, n = g.attributes.normal;
+    for (let i = 0; i < p.count; i++){ p.setXYZ(i, p.getZ(i) - (w - b * 2) / 2, p.getY(i), p.getX(i)); n.setXYZ(i, n.getZ(i), n.getY(i), n.getX(i)); }
+    add(o, g, col, true);
+  };
+  const box = (o, w, h, d, x, y, z, col) => { const g = new THREE.BoxGeometry(w, h, d); g.translate(x, y, z); add(o, g, col); };
+  const quad = (o, a, b, c, d, col) => { const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute([...a, ...b, ...c, ...a, ...c, ...d], 3)); g.computeVertexNormals(); add(o, g, col); };
+  const wheel = (z, r, w) => { for (const s of [-1, 1]){
+    const t = new THREE.CylinderGeometry(r, r, 0.24, 18); t.rotateZ(Math.PI / 2); t.translate(s * (w / 2 - 0.13), r, z); add(body, t, 0x15161a);
+    const h = new THREE.CylinderGeometry(r * 0.58, r * 0.5, 0.05, 12); h.rotateZ(-s * Math.PI / 2); h.translate(s * (w / 2 + 0.005), r, z); add(body, h, 0xa9b0b8);
+    const k = new THREE.CylinderGeometry(r * 0.18, r * 0.18, 0.06, 8); k.rotateZ(Math.PI / 2); k.translate(s * (w / 2 + 0.02), r, z); add(body, k, 0x4a5058); } };
+  // 下回りの輪郭：タイヤの所を丸くくり抜く
+  const hull = (top, wheels, r, y0) => { const q = new THREE.Shape(); q.moveTo(top[0][0], top[0][1]); for (const t of top.slice(1)) q.lineTo(t[0], t[1]);
+    for (const wz of wheels){ q.lineTo(wz + r, y0); q.absarc(wz, r * 0.86, r, Math.asin((y0 - r * 0.86) / r), Math.PI - Math.asin((y0 - r * 0.86) / r), false); } return q; };
+  if (kind === "taxi"){
+    const Y = 0xf0ad24, G = 0x1c2733;
+    side(body, hull([[-2.3, 0.3], [-2.36, 0.55], [-2.28, 0.76], [-1.0, 0.93], [1.45, 0.97], [2.26, 0.92], [2.34, 0.62], [2.3, 0.3]], [1.42, -1.42], 0.41, 0.3), 1.86, Y, 0.06);
+    side(body, [[-1.02, 0.9], [-0.3, 1.44], [0.92, 1.46], [1.62, 0.94]], 1.56, Y, 0.06);
+    side(body, [[-0.80, 0.98], [-0.26, 1.37], [0.24, 1.38], [0.24, 0.98]], 1.585, G); side(body, [[0.33, 0.98], [0.33, 1.38], [0.86, 1.38], [1.38, 0.98]], 1.585, G);
+    quad(body, [0.66, 0.955, -0.985], [-0.66, 0.955, -0.985], [-0.58, 1.425, -0.36], [0.58, 1.425, -0.36], 0x2c3d50);
+    quad(body, [-0.66, 0.985, 1.60], [0.66, 0.985, 1.60], [0.58, 1.43, 1.0], [-0.58, 1.43, 1.0], 0x22303f);
+    for (let i = 0; i < 18; i++) for (const s of [-1, 1]) if (i % 2) box(body, 0.012, 0.09, 0.13, s * 0.932, 0.80, -1.12 + i * 0.13, 0x16181c); else box(body, 0.012, 0.09, 0.13, s * 0.932, 0.71, -1.12 + i * 0.13, 0x16181c);   // 市松の帯
+    for (const s of [-1, 1]){ box(body, 0.16, 0.12, 0.09, s * 1.0, 1.02, -0.72, Y); box(body, 0.012, 0.03, 0.16, s * 0.935, 0.88, 0.12, 0xd8dce0); box(body, 0.012, 0.03, 0.16, s * 0.935, 0.88, 1.05, 0xd8dce0); }
+    box(body, 1.8, 0.14, 0.12, 0, 0.42, -2.35, 0x2a2d33); box(body, 1.8, 0.14, 0.12, 0, 0.42, 2.33, 0x2a2d33); box(body, 0.8, 0.14, 0.04, 0, 0.62, -2.35, 0x17191d); box(body, 0.46, 0.13, 0.02, 0, 0.6, 2.345, 0xe8ecef);
+    wheel(-1.42, 0.34, 1.86); wheel(1.42, 0.34, 1.86);
+    for (const s of [-1, 1]){ box(lamp, 0.36, 0.15, 0.06, s * 0.68, 0.64, -2.33, 0xfff3cf); box(lamp, 0.36, 0.13, 0.05, s * 0.68, 0.76, 2.32, 0xff2a1c); }
+    box(body, 0.74, 0.05, 0.3, 0, 1.485, 0.2, 0x2a2d33); box(lamp, 0.66, 0.2, 0.22, 0, 1.6, 0.2, 0xffe9a0);
   } else {
-    const cab = new THREE.Mesh(new THREE.BoxGeometry(1.85, 1.15, 1.2), new THREE.MeshLambertMaterial({ color:0x4a5866 }));
-    cab.position.set(0, 0.9, -2.0); g.add(cab);
+    const W = 0xdfe4e8, B = 0x2f6ea5, G = 0x1c2733;
+    box(body, 1.1, 0.2, 4.3, 0, 0.56, 0.15, 0x24272c);
+    side(body, hull([[-2.34, 0.36], [-2.38, 0.95], [-2.18, 1.98], [-2.02, 2.1], [-0.92, 2.1], [-0.88, 0.36]], [-1.52], 0.44, 0.36), 1.86, B, 0.05);
+    side(body, [[-2.1, 1.22], [-1.98, 1.86], [-1.24, 1.86], [-1.24, 1.22]], 1.885, G);
+    quad(body, [0.76, 1.2, -2.36], [-0.76, 1.2, -2.36], [-0.72, 1.92, -2.215], [0.72, 1.92, -2.215], 0x2c3d50);
+    side(body, [[-0.72, 0.74], [-0.72, 2.72], [2.34, 2.72], [2.34, 0.74]], 1.96, W, 0.04);
+    for (const s of [-1, 1]){ box(body, 0.012, 0.34, 3.0, s * 0.982, 1.62, 0.81, B); box(body, 0.012, 0.07, 3.0, s * 0.982, 1.36, 0.81, 0xf0ad24); for (let i = 0; i < 6; i++) box(body, 0.014, 1.86, 0.03, s * 0.98, 1.73, -0.5 + i * 0.52, 0xb9c0c7);
+      box(body, 0.1, 0.34, 0.16, s * 1.02, 1.5, -2.2, 0x24272c); box(body, 0.05, 0.16, 1.0, s * 0.86, 0.5, 0.05, 0x5a616a); }
+    box(body, 0.03, 1.8, 0.02, 0, 1.73, 2.345, 0x8d959d); for (const s of [-1, 1]) box(body, 0.04, 0.5, 0.04, s * 0.14, 1.5, 2.36, 0x5a616a);
+    box(body, 1.84, 0.2, 0.12, 0, 0.46, -2.36, 0xc8ced4); box(body, 1.1, 0.2, 0.03, 0, 0.8, -2.385, 0x17191d); box(body, 1.8, 0.12, 0.1, 0, 0.5, 2.3, 0x2a2d33);
+    wheel(-1.52, 0.37, 1.86); wheel(1.12, 0.37, 1.86); wheel(1.92, 0.37, 1.86);
+    for (const s of [-1, 1]){ box(lamp, 0.3, 0.2, 0.06, s * 0.7, 0.8, -2.37, 0xfff3cf); box(lamp, 0.26, 0.14, 0.05, s * 0.76, 0.64, 2.34, 0xff2a1c); box(lamp, 0.12, 0.06, 0.05, s * 0.8, 2.6, -0.76, 0xffb03a); }
   }
+  const out = o => { const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(o.P, 3)); g.setAttribute("normal", new THREE.Float32BufferAttribute(o.N, 3)); g.setAttribute("color", new THREE.Float32BufferAttribute(o.C, 3)); g.userData.keep = true; return g; };
+  return (carGeoCache[kind] = [out(body), out(lamp)]);
+}
+let carGlowT = null;
+function carGlowTex(){   // やわらかい影と、2本の光の帯
+  if (carGlowT) return carGlowT;
+  const mk = f => { const n = 128, c = document.createElement("canvas"); c.width = c.height = n; const g = c.getContext("2d"), d = g.createImageData(n, n); for (let y = 0; y < n; y++) for (let x = 0; x < n; x++){ const k = (y * n + x) * 4; d.data[k] = d.data[k + 1] = d.data[k + 2] = 255; d.data[k + 3] = 255 * Math.max(0, Math.min(1, f(x / (n - 1) * 2 - 1, 1 - y / (n - 1)))); } g.putImageData(d, 0, 0); return new THREE.CanvasTexture(c); };
+  const sh = mk((x, v) => { const y = v * 2 - 1, dx = Math.max(0, Math.abs(x) - 0.5) / 0.5, dy = Math.max(0, Math.abs(y) - 0.7) / 0.3; return 1 - smooth01(0, 1, Math.hypot(dx, dy)); });
+  const bm = mk((x, v) => { let t = 0; for (const s of [-1, 1]){ const cx = s * (0.2 + 0.1 * v), w = 0.09 + 0.45 * v; t += Math.exp(-Math.pow((x - cx) / w, 2) * 2.2) * 0.62; } return t * smooth01(0, 0.06, v) * Math.pow(1 - v, 1.5) * (1 - smooth01(0.8, 1, Math.abs(x))); });
+  return (carGlowT = [sh, bm]);
+}
+function car(axis, lane, start, dirSign, speed, kind){
+  const g = new THREE.Group(), [b, l] = carGeo(kind), [ts, tb] = carGlowTex();
+  g.add(new THREE.Mesh(b, new THREE.MeshPhongMaterial({ vertexColors:true, specular:0x8a94a8, shininess:50 })));
+  g.add(new THREE.Mesh(l, new THREE.MeshBasicMaterial({ vertexColors:true })));
+  const lay = (w, d, z, y, o) => { const m = new THREE.Mesh(new THREE.PlaneGeometry(w, d), new THREE.MeshBasicMaterial(Object.assign({ transparent:true, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-4, polygonOffsetUnits:-4 }, o))); m.rotation.x = -Math.PI / 2; m.position.set(0, y, z); m.renderOrder = 1; g.add(m); };
+  lay(3.3, 6.2, 0, 0.03, { map:ts, color:0x000000, opacity:0.75 });                                     // 車の下の影
+  lay(6.4, 12, -8.1, 0.045, { map:tb, color:0xffdf9c, opacity:0.75, blending:THREE.AdditiveBlending });   // 路面を照らす前照灯
   g.rotation.y = axis === "z" ? (dirSign < 0 ? 0 : Math.PI) : (dirSign < 0 ? Math.PI / 2 : -Math.PI / 2);
   if (axis === "z") g.position.set(lane, 0, start); else g.position.set(start, 0, lane);
   courseGroup.add(g);
@@ -1410,6 +1464,59 @@ function building(x, z, w, d, h, color){
   colliders.push({ x, z, hw: w / 2, hd: d / 2, h });
   return g;
 }
+/* 色つきの部品を1つの形にまとめる（鳥居・祠） */
+function partsMesh(build){
+  const P = [], N = [], C = [];
+  const add = (g0, col) => { const g = g0.index ? g0.toNonIndexed() : g0, p = g.attributes.position, n = g.attributes.normal, c = new THREE.Color(col); for (let i = 0; i < p.count; i++){ P.push(p.getX(i), p.getY(i), p.getZ(i)); N.push(n.getX(i), n.getY(i), n.getZ(i)); C.push(c.r, c.g, c.b); } };
+  const box = (w, h, d, x, y, z, col, rz) => { const g = new THREE.BoxGeometry(w, h, d); if (rz) g.rotateZ(rz); g.translate(x, y, z); add(g, col); };
+  const lathe = (pts, x, y, z, col, seg) => { const g = new THREE.LatheGeometry(pts.map(q => new THREE.Vector2(q[0], q[1])), seg || 20); g.translate(x, y, z); add(g, col); };
+  const bar = (L, hw, prof, col) => {   // 左右へ反り上がる横木。prof(t) → [下の高さ, 上の高さ]（t：中央0〜端1）
+    const V = [], n = 28; for (let i = 0; i < n; i++){ const q = [i / n * 2 - 1, (i + 1) / n * 2 - 1].map(t => { const [a, b, e] = prof(Math.abs(t)); return [t * L / 2, a, b, t * (L / 2 + (e || 0))]; }), [a, b] = q;
+      const f = (...v) => V.push(...v[0], ...v[1], ...v[2], ...v[0], ...v[2], ...v[3]);
+      f([a[0], a[1], hw], [b[0], b[1], hw], [b[3], b[2], hw], [a[3], a[2], hw]); f([b[0], b[1], -hw], [a[0], a[1], -hw], [a[3], a[2], -hw], [b[3], b[2], -hw]);
+      f([a[3], a[2], hw], [b[3], b[2], hw], [b[3], b[2], -hw], [a[3], a[2], -hw]); f([a[0], a[1], -hw], [b[0], b[1], -hw], [b[0], b[1], hw], [a[0], a[1], hw]);
+      if (i === 0) f([a[0], a[1], -hw], [a[0], a[1], hw], [a[3], a[2], hw], [a[3], a[2], -hw]); if (i === n - 1) f([b[0], b[1], hw], [b[0], b[1], -hw], [b[3], b[2], -hw], [b[3], b[2], hw]); }
+    const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(V, 3)); g.computeVertexNormals(); add(g, col); };
+  build({ add, box, lathe, bar });
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(P, 3)); g.setAttribute("normal", new THREE.Float32BufferAttribute(N, 3)); g.setAttribute("color", new THREE.Float32BufferAttribute(C, 3));
+  const m = new THREE.Mesh(g, new THREE.MeshPhongMaterial({ vertexColors:true, specular:0x2a2420, shininess:24 })); courseGroup.add(m); regOccluder(m, true); return m;
+}
+/* 鳥居（明神鳥居）：反りのある笠木と島木、貫、くさび、額、しめ縄。柱の位置と太さは当たり判定（±3.4、半径0.45、高さ6.4）に合わせる */
+function torii(x, z){
+  const R1 = 0xc8371f, R2 = 0xa92c1a, K = 0x24201f, ST = 0x9a968c;
+  partsMesh(({ add, box, lathe, bar }) => {
+    for (const s of [-1, 1]){
+      const px = s * 3.4;
+      lathe([[0, -0.5], [0.72, -0.5], [0.74, 0.12], [0.62, 0.26], [0.44, 0.3], [0, 0.3]], px, 0, 0, ST, 24);                                  // 礎石
+      lathe([[0.425, 0.28], [0.425, 0.95], [0.4, 0.99], [0.38, 0.99]], px, 0, 0, K);                                                       // 根巻き
+      lathe([[0.385, 0.95], [0.38, 2.4], [0.355, 4.4], [0.33, 5.95]], px, 0, 0, R1); lathe([[0.33, 5.8], [0.44, 5.86], [0.44, 6.0], [0.36, 6.02]], px, 0, 0, R2);   // 柱と台輪
+      box(0.1, 0.2, 0.62, px - 0.42, 5.12, 0, K, 0.12); box(0.1, 0.2, 0.62, px + 0.42, 5.12, 0, K, -0.12);                                 // くさび
+    }
+    box(9.2, 0.46, 0.34, 0, 4.84, 0, R1); for (const s of [-1, 1]) box(0.03, 0.36, 0.26, s * 4.61, 4.84, 0, 0xe8dcc4);                      // 貫
+    const cv = t => 0.46 * Math.pow(t, 2.6);
+    bar(9.6, 0.34, t => [6.0 + cv(t), 6.36 + cv(t), 0.1], R1); bar(10.4, 0.44, t => [6.36 + cv(t), 6.66 + cv(t) * 1.12, 0.16], R2); bar(10.75, 0.54, t => [6.66 + cv(t) * 1.12, 6.8 + cv(t) * 1.18, 0.1], K);   // 島木・笠木・黒い屋根板
+    box(0.42, 0.95, 0.26, 0, 5.53, 0, R1);                                                                                                // 額束
+    box(0.98, 1.22, 0.1, 0, 5.52, 0.24, 0xc99a3a); box(0.8, 1.04, 0.04, 0, 5.52, 0.3, 0x1f2f4a); for (const y of [5.76, 5.5, 5.24]) box(0.34, 0.07, 0.03, 0, y, 0.33, 0xe2b954); box(0.06, 0.7, 0.03, 0, 5.5, 0.332, 0xe2b954);   // 額
+    const sag = t => 4.42 - 0.62 * (1 - t * t);                                                                                             // しめ縄
+    for (let k = 0; k < 2; k++){ const c = new THREE.CatmullRomCurve3(Array.from({ length:73 }, (_, i) => { const t = i / 36 - 1, a = i * 0.95 + k * Math.PI, q = 0.075 * (1.35 - Math.abs(t) * 0.6); return new THREE.Vector3(t * 3.08, sag(t) + Math.sin(a) * q, 0.08 + Math.cos(a) * q); })); add(new THREE.TubeGeometry(c, 110, 0.1, 6), k ? 0xd2b878 : 0xbfa361); }
+    for (const t of [-0.66, -0.22, 0.22, 0.66]){ const bx = t * 3.08, by = sag(t) - 0.1; for (let i = 0; i < 4; i++) box(0.2, 0.24, 0.02, bx + (i % 2 ? 0.1 : -0.06), by - 0.12 - i * 0.2, 0.1 + i * 0.012, 0xf4f1ea, i % 2 ? 0.22 : -0.22); }   // 紙垂
+  }).position.set(x, groundH(x, z), z);
+}
+/* 祠：石の台、木の社、反り屋根、賽銭箱、石灯籠 */
+function hokora(x, z){
+  partsMesh(({ add, box, lathe }) => {
+    const W = 0x7a5434, D = 0x54381f, ST = 0x9a968c, T = 0x3c4a4e;
+    box(3.2, 0.7, 2.5, 0, 0.02, 0, 0x8a867c); box(2.8, 0.2, 2.1, 0, 0.46, 0, ST); box(1.2, 0.2, 0.5, 0, 0.16, 1.42, ST);
+    box(1.9, 1.35, 1.2, 0, 1.23, 0, W); for (const s of [-1, 1]) for (const d of [-1, 1]) box(0.15, 1.5, 0.15, s * 0.95, 1.28, d * 0.6, D);
+    box(2.2, 0.1, 1.6, 0, 0.61, 0.1, D); box(2.1, 0.12, 0.1, 0, 1.92, 0.62, D);
+    for (const s of [-1, 1]){ box(0.68, 1.05, 0.05, s * 0.36, 1.2, 0.615, 0x94693f); for (let i = 0; i < 4; i++) box(0.03, 0.62, 0.03, s * 0.36 - 0.24 + i * 0.16, 1.38, 0.645, D); box(0.6, 0.03, 0.03, s * 0.36, 1.05, 0.645, D); }
+    const n = 9; for (const s of [-1, 1]) for (let i = 0; i < n; i++){   // 正面と背面へ流れる反り屋根
+      const f = t => [1.55 * t, 2.85 - 1.05 * Math.pow(t, 0.72) + 0.2 * t * t], a = f(i / n), b = f((i + 1) / n), L = Math.hypot(b[0] - a[0], b[1] - a[1]), g = new THREE.BoxGeometry(2.9 + 0.12 * (i / n), 0.12, L + 0.04); g.rotateX(s * Math.atan2(a[1] - b[1], b[0] - a[0])); g.translate(0, (a[1] + b[1]) / 2, s * (a[0] + b[0]) / 2); add(g, i % 2 ? T : 0x46565a); }
+    box(3.05, 0.22, 0.3, 0, 2.92, 0, 0x2c3538); for (const s of [-1, 1]){ box(0.16, 0.34, 0.36, s * 1.5, 2.96, 0, 0x2c3538); }
+    box(0.8, 0.34, 0.34, 0, 0.42, 1.3, D); for (let i = 0; i < 5; i++) box(0.05, 0.03, 0.3, -0.28 + i * 0.14, 0.6, 1.3, W);
+    for (const s of [-1, 1]){ const lx = s * 1.42; lathe([[0, -0.3], [0.26, -0.3], [0.26, 0.12], [0.12, 0.2], [0.1, 0.85], [0.24, 0.95], [0.24, 1.02], [0, 1.02]], lx, 0, 1.25, ST, 8); box(0.3, 0.3, 0.3, lx, 1.17, 1.25, 0xf2d48c); for (const a of [-1, 1]) for (const b of [-1, 1]) box(0.07, 0.32, 0.07, lx + a * 0.14, 1.17, 1.25 + b * 0.14, ST); lathe([[0.38, 1.32], [0.36, 1.38], [0.12, 1.56], [0.07, 1.68], [0, 1.72]], lx, 0, 1.25, 0x86827a, 6); }
+  }).position.set(x, groundH(x, z), z);
+}
 /* ---- 装飾：コース1「草原」 ---- */
 function decorateGrass(){
   // 湖（右側）と砂浜
@@ -1425,24 +1532,9 @@ function decorateGrass(){
   }
   for (let i=0;i<10;i++) tree(-60+rand()*120, -378-rand()*16, 1+rand()*0.7);  // グリーン奥
   // 鳥居（カップ奥）と祠
-  const red = new THREE.MeshLambertMaterial({ color:0xc23a24 });
-  const g = new THREE.Group();
-  for (const sx of [-3.4, 3.4]){
-    const p = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 6.4, 8), red);
-    p.position.set(sx, 3.2, 0); g.add(p);
-  }
-  const top = new THREE.Mesh(new THREE.BoxGeometry(10.6, 0.62, 0.8), red); top.position.y = 6.6; g.add(top);
-  const mid = new THREE.Mesh(new THREE.BoxGeometry(8.2, 0.45, 0.6), red); mid.position.y = 5.2; g.add(mid);
-  g.position.set(0, groundH(0, CUP.z - 9), CUP.z - 9); courseGroup.add(g);
-  regOccluder(g);
+  torii(0, CUP.z - 9);
   colliders.push({ x:-3.4, z:CUP.z - 9, r:0.45, gr:0.45, h:6.4 }, { x:3.4, z:CUP.z - 9, r:0.45, gr:0.45, h:6.4 });   // 鳥居の柱（間は抜けられる）
-  const shrine = new THREE.Group();
-  const body = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.8, 1.6), new THREE.MeshLambertMaterial({ color:0xd8cfc0 }));
-  body.position.y = 0.9; shrine.add(body);
-  const roof = new THREE.Mesh(new THREE.ConeGeometry(2.4, 1.1, 4), new THREE.MeshLambertMaterial({ color:0x5b4632 }));
-  roof.position.y = 2.35; roof.rotation.y = Math.PI/4; shrine.add(roof);
-  shrine.position.set(0, groundH(0, CUP.z - 13.5), CUP.z - 13.5); courseGroup.add(shrine);
-  regOccluder(shrine);
+  hokora(0, CUP.z - 13.5);
   colliders.push({ x:0, z:CUP.z - 13.5, r:1.7, gr:1.7, h:2.9 });
 }
 /* ---- 装飾：コース2「都会（早朝）」 ---- */
@@ -1537,16 +1629,7 @@ function decorateMount(){
     }
   }
   // 山頂の鳥居（クレーター跡のグリーン奥）
-  const red = new THREE.MeshLambertMaterial({ color:0xc23a24 });
-  const g = new THREE.Group();
-  for (const sx of [-3.4, 3.4]){
-    const p = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 6.4, 8), red);
-    p.position.set(sx, 3.2, 0); g.add(p);
-  }
-  const top = new THREE.Mesh(new THREE.BoxGeometry(10.6, 0.62, 0.8), red); top.position.y = 6.6; g.add(top);
-  const mid = new THREE.Mesh(new THREE.BoxGeometry(8.2, 0.45, 0.6), red); mid.position.y = 5.2; g.add(mid);
-  g.position.set(0, groundH(0, CUP.z - 9), CUP.z - 9); courseGroup.add(g);
-  regOccluder(g);
+  torii(0, CUP.z - 9);
   colliders.push({ x:-3.4, z:CUP.z - 9, r:0.45, gr:0.45, h:6.4 }, { x:3.4, z:CUP.z - 9, r:0.45, gr:0.45, h:6.4 });
 }
 /* ---- 装飾：コース9「都会（深夜）」 ---- */
